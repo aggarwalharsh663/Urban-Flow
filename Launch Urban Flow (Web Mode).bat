@@ -9,22 +9,12 @@ REM and irrevocably vest all copyright and intellectual property rights solely i
 setlocal
 cd /d "%~dp0"
 
-echo ============================================================
-echo  Urban Flow - Adaptive Traffic Signal System
-echo  Launching Smart App Control Compliant Mode...
-echo ============================================================
-
 set "PYTHON_EXE=%~dp0backend\python\python.exe"
-
 if not exist "%PYTHON_EXE%" (
-    echo [ERROR] Backend Python runtime not found at:
-    echo "%PYTHON_EXE%"
+    echo [ERROR] Python not found.
     pause
     exit /b 1
 )
 
-start "Urban Flow Engine" /min "%PYTHON_EXE%" -m uvicorn main:app --host 127.0.0.1 --port 8000 --app-dir "%~dp0backend"
-
-timeout /t 2 /nobreak >nul
-start http://127.0.0.1:8000/
+start "" "%PYTHON_EXE%" "%~dp0run_web.py"
 exit /b 0
