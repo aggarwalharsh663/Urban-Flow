@@ -17,6 +17,7 @@ borderless desktop experience without requiring any security degradation.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -127,8 +128,20 @@ def try_launch_electron() -> subprocess.Popen | None:
 
 
 def launch_edge_app() -> bool:
+    edge_candidates = [
+        shutil.which("msedge"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Microsoft", "Edge", "Application", "msedge.exe"),
+    ]
+    for candidate in edge_candidates:
+        if candidate and os.path.isfile(candidate):
+            try:
+                subprocess.Popen([candidate, f"--app={APP_URL}", "--window-size=1280,850"])
+                return True
+            except Exception:
+                pass
     try:
-        ret = os.system(f'start msedge --app="{APP_URL}" --window-size=1280,850')
+        ret = os.system(f'start "" msedge --app="{APP_URL}" --window-size=1280,850')
         return ret == 0
     except Exception:
         return False
@@ -139,15 +152,15 @@ def launch_fallback_browser():
 
 
 def main():
-    start_backend()
-
     # 1. Attempt classic Electron first (works when SAC is in evaluation or disabled)
+    # Only spawn uvicorn web server if Electron is unavailable or blocked, avoiding duplicate Python processes.
     electron_proc = try_launch_electron()
     if electron_proc:
         electron_proc.wait()
         return
 
-    # 2. Fallback to Microsoft-signed Edge App mode (100% compliant with Smart App Control)
+    # 2. Start local FastAPI backend and launch Microsoft-signed Edge App mode (100% SAC compliant)
+    start_backend()
     opened = launch_edge_app()
     if not opened:
         # 3. Fallback to default system browser
