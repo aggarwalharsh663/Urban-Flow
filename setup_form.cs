@@ -849,17 +849,17 @@ namespace UrbanFlowSetup
 
                 IShellLinkW link = (IShellLinkW)new ShellLink();
                 link.SetDescription("Urban Flow - Adaptive Traffic Signal System");
-                if (File.Exists(electronExe))
-                {
-                    link.SetPath(electronExe);
-                    link.SetArguments("\"" + frontendDir + "\"");
-                    link.SetWorkingDirectory(frontendDir);
-                }
-                else if (File.Exists(vbsPath) && File.Exists(wscriptExe))
+                if (File.Exists(vbsPath) && File.Exists(wscriptExe))
                 {
                     link.SetPath(wscriptExe);
                     link.SetArguments("\"" + vbsPath + "\"");
                     link.SetWorkingDirectory(targetDir);
+                }
+                else if (File.Exists(electronExe))
+                {
+                    link.SetPath(electronExe);
+                    link.SetArguments("\"" + frontendDir + "\"");
+                    link.SetWorkingDirectory(frontendDir);
                 }
                 if (File.Exists(iconPath))
                 {
@@ -874,6 +874,22 @@ namespace UrbanFlowSetup
                 {
                     string startMenuShortcut = Path.Combine(startMenuPath, "Urban Flow.lnk");
                     file.Save(startMenuShortcut, false);
+                }
+
+                string webVbsPath = Path.Combine(targetDir, "Urban Flow (Web Mode).vbs");
+                if (File.Exists(webVbsPath) && File.Exists(wscriptExe))
+                {
+                    IShellLinkW webLink = (IShellLinkW)new ShellLink();
+                    webLink.SetDescription("Urban Flow - Smart App Control Compliant Mode");
+                    webLink.SetPath(wscriptExe);
+                    webLink.SetArguments("\"" + webVbsPath + "\"");
+                    webLink.SetWorkingDirectory(targetDir);
+                    if (File.Exists(iconPath))
+                    {
+                        webLink.SetIconLocation(iconPath, 0);
+                    }
+                    IPersistFile webFile = (IPersistFile)webLink;
+                    webFile.Save(Path.Combine(desktopPath, "Urban Flow (Web Mode).lnk"), false);
                 }
             }
             catch

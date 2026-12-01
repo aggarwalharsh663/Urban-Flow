@@ -6,6 +6,7 @@
 # and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
 
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -51,6 +52,10 @@ EXCLUDE_PATTERNS = [
     "electron.log",
     "debug.log",
     ".urban_flow_token",
+    "urban flow setup.exe",
+    "urban-flow-v1.0-standalone.zip",
+    "electron_unsigned.exe",
+    "electron_test.exe",
 ]
 
 def is_excluded(rel_str: str) -> bool:
@@ -58,7 +63,7 @@ def is_excluded(rel_str: str) -> bool:
     for pat in EXCLUDE_PATTERNS:
         if pat.lower() in normalized:
             return True
-    if normalized.endswith((".pyc", ".pyo", ".log", ".tmp")):
+    if normalized.endswith((".pyc", ".pyo", ".log", ".tmp", ".bak")):
         return True
     return False
 
@@ -68,34 +73,45 @@ def sign_binaries_in_dir(target_dir: Path):
     Never sign with local self-signed certificates, as Smart App Control blocks them."""
     if not target_dir.is_dir():
         return
+    safe_target = str(target_dir).replace("'", "''")
     unblock_script = f"""
     $targets = @(
-        '{target_dir}\\backend\\python\\python.exe',
-        '{target_dir}\\backend\\python\\pythonw.exe',
-        '{target_dir}\\Urban Flow.exe',
-        '{target_dir}\\updater.exe'
+        '{safe_target}\\backend\\python\\python.exe',
+        '{safe_target}\\backend\\python\\pythonw.exe',
+        '{safe_target}\\Urban Flow.exe',
+        '{safe_target}\\updater.exe'
     )
     foreach ($t in $targets) {{
         if (Test-Path $t) {{
             Unblock-File -Path $t -ErrorAction SilentlyContinue
         }}
     }}
-    $cert = Get-ChildItem Cert:\\CurrentUser\\My | Where-Object {{
-        $_.HasPrivateKey -and ($_.Issuer -ne $_.Subject) -and $_.Verify()
+    $now = Get-Date
+    $cert = Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object {{
+        $_.HasPrivateKey -and ($_.Issuer -ne $_.Subject) -and ($_.NotAfter -gt $now) -and ($_.NotBefore -le $now)
     }} | Select-Object -First 1
     if ($cert) {{
         $customTargets = @(
-            '{target_dir}\\Urban Flow.exe',
-            '{target_dir}\\updater.exe'
+            '{safe_target}\\Urban Flow.exe',
+            '{safe_target}\\updater.exe'
         )
         foreach ($t in $customTargets) {{
             if (Test-Path $t) {{
-                Set-AuthenticodeSignature -FilePath $t -Certificate $cert | Out-Null
+                $sig = Set-AuthenticodeSignature -FilePath $t -Certificate $cert
+                if ($sig.Status -ne 'Valid') {{
+                    Write-Warning "Signature status for $($t): $($sig.StatusMessage)"
+                }}
             }}
         }}
     }}
     """
-    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", unblock_script], capture_output=True, text=True)
+    res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", unblock_script], capture_output=True, text=True)
+    if res.stdout and res.stdout.strip():
+        print(res.stdout.strip())
+    if res.stderr and res.stderr.strip():
+        print(res.stderr.strip(), file=sys.stderr)
+    if res.returncode != 0:
+        print(f"Warning: Binary unblock/signing script exited with code {res.returncode}", file=sys.stderr)
 
 def main():
     payload_zip = WORK_DIR / "urban_flow_payload.zip"
@@ -136,7 +152,7 @@ def main():
                     total_files += 1
 
                     if total_files % 1000 == 0:
-                        print(f"Packaged {total_files} files...")
+                        print(f"Packaged {total_files} files...", flush=True)
 
             # 2. Add any additional files from WORK_DIR that might not be in SOURCE_DIR
             for root, dirs, files in os.walk(WORK_DIR):
@@ -145,7 +161,7 @@ def main():
                     continue
 
                 for file in files:
-                    if file in ["urban_flow_payload.zip", "update_payload.zip"]:
+                    if file.lower() in {"urban_flow_payload.zip", "update_payload.zip", "urban flow setup.exe"} or file.lower().endswith(".zip"):
                         continue
                     full_path = Path(root) / file
                     rel = full_path.relative_to(WORK_DIR)
@@ -170,13 +186,14 @@ def main():
     manifest = WORK_DIR / "app.manifest"
     emblem = WORK_DIR / "frontend/public/urban-flow-dark.png"
 
+    local_out = WORK_DIR / "Urban Flow Setup.exe"
     cmd = [
         str(CSC_EXE),
         "/nologo",
         "/target:winexe",
         "/platform:x64",
         "/optimize+",
-        f"/out:{OUT_EXE}",
+        f"/out:{local_out}",
         f"/win32icon:{icon_ico}",
         f"/win32manifest:{manifest}",
         "/reference:System.IO.Compression.dll",
@@ -194,20 +211,29 @@ def main():
         print("Compilation STDOUT:\n", res.stdout)
         sys.exit(res.returncode)
 
+    if local_out != OUT_EXE:
+        shutil.copy2(local_out, OUT_EXE)
+        print(f"Copied {local_out.name} to {OUT_EXE}")
+        try:
+            local_out.unlink()
+        except Exception:
+            pass
+
     print(f"SUCCESS: {OUT_EXE} compiled cleanly! ({OUT_EXE.stat().st_size / (1024 * 1024):.1f} MB)")
 
-    print("=== [3/4] Unblocking and verifying output executable ===")
+    print("=== [3/4] Unblocking output executable ===")
+    safe_out = str(OUT_EXE).replace("'", "''")
     sign_script = f"""
-    Unblock-File -Path '{OUT_EXE}' -ErrorAction SilentlyContinue
-    $cert = Get-ChildItem Cert:\\CurrentUser\\My | Where-Object {{
-        $_.HasPrivateKey -and ($_.Issuer -ne $_.Subject) -and $_.Verify()
-    }} | Select-Object -First 1
-    if ($cert) {{
-        Set-AuthenticodeSignature -FilePath '{OUT_EXE}' -Certificate $cert | Out-Null
-        Write-Host "Authenticode signed with: $($cert.Thumbprint)"
-    }}
+    $outPath = '{safe_out}'
+    Unblock-File -Path $outPath -ErrorAction SilentlyContinue
     """
-    subprocess.run(["powershell", "-NoProfile", "-Command", sign_script], capture_output=True, text=True)
+    res_sign = subprocess.run(["powershell", "-NoProfile", "-Command", sign_script], capture_output=True, text=True)
+    if res_sign.stdout and res_sign.stdout.strip():
+        print(res_sign.stdout.strip())
+    if res_sign.stderr and res_sign.stderr.strip():
+        print(res_sign.stderr.strip(), file=sys.stderr)
+    if res_sign.returncode != 0:
+        print(f"Warning: Executable signing script exited with code {res_sign.returncode}", file=sys.stderr)
 
     if "--clean" in sys.argv and payload_zip.is_file():
         try:
