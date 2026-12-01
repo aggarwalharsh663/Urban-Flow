@@ -1,9 +1,9 @@
 # Urban Flow - Adaptive Traffic Signal System
-# Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 #
-# Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+# Original Author & Sole Intellectual Property Owner: Urban Flow
 # Any additions, modifications, or contributed files to this project automatically
-# and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 from __future__ import annotations
 
@@ -46,8 +46,8 @@ def test_copyright_valid_token_with_read_scope(setup_ipc_env):
     res = ipc_worker.process_ipc_request(req)
     assert res["id"] == "req-copy-valid"
     assert res["ok"] is True
-    assert res["result"]["author"] == "Harsh Aggarwal"
-    assert "Harsh Aggarwal" in res["result"]["copyright"]
+    assert res["result"]["author"] == "Urban Flow"
+    assert "Urban Flow" in res["result"]["copyright"]
 
 
 # 2. Missing token rejected
@@ -133,10 +133,10 @@ def test_unknown_ipc_action_rejected(setup_ipc_env):
 def test_correct_copyright_handler_dispatch():
     """Verify handle_copyright payload content."""
     res = ipc_worker.handle_copyright({})
-    assert res["author"] == "Harsh Aggarwal"
+    assert res["author"] == "Urban Flow"
     assert "2026" in res["copyright"]
-    assert "Harsh Aggarwal" in res["copyright"]
-    assert "Harsh Aggarwal" in res["terms"]
+    assert "Urban Flow" in res["copyright"]
+    assert "Urban Flow" in res["terms"]
 
 
 # 8. Frontend-to-backend copyright request format
@@ -154,7 +154,7 @@ def test_frontend_to_backend_copyright_request(setup_ipc_env):
     res = ipc_worker.process_ipc_request(electron_req)
     assert res["id"] == "req-electron-fmt-001"
     assert res["ok"] is True
-    assert res["result"]["author"] == "Harsh Aggarwal"
+    assert res["result"]["author"] == "Urban Flow"
     assert res["result"]["project"] == "Urban Flow"
 
 

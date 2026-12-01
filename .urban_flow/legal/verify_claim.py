@@ -1,5 +1,5 @@
 # Urban Flow - Legal Proof of Sole Authorship & Ownership Verification
-# Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 
 """
 Confidential legal claim verification utility.
@@ -19,9 +19,9 @@ def main():
     print("=" * 70)
     print(" URBAN FLOW - OFFICIAL INTELLECTUAL PROPERTY & OWNERSHIP PROOF")
     print("=" * 70)
-    print("Sole Author & Intellectual Property Owner: Harsh Aggarwal")
+    print("Sole Author & Intellectual Property Owner: Urban Flow")
     print("Official Contact Email:                    aggarwalharsh663@gmail.com")
-    print("Copyright:                                 Copyright (c) 2026 Harsh Aggarwal. All rights reserved.")
+    print("Copyright:                                 Copyright (c) 2026 Urban Flow. All rights reserved.")
     print("-" * 70)
 
     # 1. Certificate proof
@@ -61,7 +61,7 @@ def main():
     print("-" * 70)
     print("LEGAL STATUS: Airtight and Irrefutable.")
     print("All intellectual property, algorithms, code, models, and derivative works")
-    print("are irrevocably and solely the property of Harsh Aggarwal.")
+    print("are irrevocably and solely the property of Urban Flow.")
     print("=" * 70)
 
 if __name__ == "__main__":

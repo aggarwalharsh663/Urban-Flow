@@ -1,13 +1,14 @@
 /*
  * Urban Flow - Adaptive Traffic Signal System
- * Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+ * Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
  *
- * Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+ * Original Author & Sole Intellectual Property Owner: Urban Flow
  * Any additions, modifications, or contributed files to this project automatically
- * and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+ * and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
  */
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -20,7 +21,7 @@ using System.Windows.Forms;
 [assembly: AssemblyConfiguration("Release")]
 [assembly: AssemblyCompany("Urban Flow")]
 [assembly: AssemblyProduct("Urban Flow Desktop Application")]
-[assembly: AssemblyCopyright("Copyright © 2026 Harsh Aggarwal")]
+[assembly: AssemblyCopyright("Copyright © 2026 Urban Flow")]
 [assembly: AssemblyTrademark("Urban Flow")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
@@ -78,11 +79,43 @@ namespace UrbanFlowLauncher
             catch { }
         }
 
+        private static bool IsPathWithinAllowedRoots(string path, List<string> allowedRoots)
+        {
+            if (allowedRoots == null || allowedRoots.Count == 0) return true;
+            foreach (string root in allowedRoots)
+            {
+                if (path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
         private static bool ActivateExistingInstance(string baseDir = null)
         {
             try
             {
-                // 1. Search for any visible top-level window belonging to Urban Flow
+                List<string> allowedRoots = new List<string>();
+                if (!string.IsNullOrEmpty(baseDir) && Directory.Exists(baseDir))
+                {
+                    allowedRoots.Add(Path.GetFullPath(baseDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar);
+                }
+                string locElectron, locFrontend;
+                if (LocateElectron(baseDir, out locElectron, out locFrontend))
+                {
+                    string rFrontend = Path.GetFullPath(locFrontend).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    if (!allowedRoots.Contains(rFrontend)) allowedRoots.Add(rFrontend);
+
+                    if (Path.GetFileName(locFrontend).Equals("frontend", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string targetRoot = Path.GetDirectoryName(locFrontend);
+                        if (!string.IsNullOrEmpty(targetRoot))
+                        {
+                            string rParent = Path.GetFullPath(targetRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                            if (!allowedRoots.Contains(rParent)) allowedRoots.Add(rParent);
+                        }
+                    }
+                }
+
+                // 1. Search for any visible top-level window belonging to Urban Flow processes
                 Process[] procs = Process.GetProcesses();
                 foreach (Process proc in procs)
                 {
@@ -90,14 +123,32 @@ namespace UrbanFlowLauncher
                     {
                         if (proc.MainWindowHandle != IntPtr.Zero)
                         {
-                            string title = proc.MainWindowTitle;
-                            if (!string.IsNullOrEmpty(title) &&
-                                (title.IndexOf("Urban Flow", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 title.IndexOf("UrbanFlow", StringComparison.OrdinalIgnoreCase) >= 0))
+                            string procName = proc.ProcessName.ToLowerInvariant();
+                            bool isAppProcess = procName == "electron" || procName == "urban flow" || procName == "urbanflow";
+                            if (isAppProcess)
                             {
-                                ShowWindowAsync(proc.MainWindowHandle, SW_RESTORE);
-                                SetForegroundWindow(proc.MainWindowHandle);
-                                return true;
+                                string title = proc.MainWindowTitle;
+                                if (!string.IsNullOrEmpty(title) &&
+                                    (title.IndexOf("Urban Flow", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     title.IndexOf("UrbanFlow", StringComparison.OrdinalIgnoreCase) >= 0))
+                                {
+                                    try
+                                    {
+                                        if (proc.MainModule != null)
+                                        {
+                                            string modPath = Path.GetFullPath(proc.MainModule.FileName);
+                                            if (!IsPathWithinAllowedRoots(modPath, allowedRoots))
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    catch { }
+
+                                    ShowWindowAsync(proc.MainWindowHandle, SW_RESTORE);
+                                    SetForegroundWindow(proc.MainWindowHandle);
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -108,10 +159,9 @@ namespace UrbanFlowLauncher
                     }
                 }
 
-                // 2. Search for any running electron process originating from baseDir
-                if (!string.IsNullOrEmpty(baseDir) && Directory.Exists(baseDir))
+                // 2. Search for any running electron process originating from allowed roots
+                if (allowedRoots.Count > 0)
                 {
-                    string fullBaseDir = Path.GetFullPath(baseDir).TrimEnd('\\');
                     Process[] electronProcs = Process.GetProcessesByName("electron");
                     foreach (Process proc in electronProcs)
                     {
@@ -120,7 +170,7 @@ namespace UrbanFlowLauncher
                             if (proc.MainModule != null)
                             {
                                 string modPath = Path.GetFullPath(proc.MainModule.FileName);
-                                if (modPath.StartsWith(fullBaseDir, StringComparison.OrdinalIgnoreCase))
+                                if (IsPathWithinAllowedRoots(modPath, allowedRoots))
                                 {
                                     if (proc.MainWindowHandle != IntPtr.Zero)
                                     {
@@ -211,37 +261,61 @@ namespace UrbanFlowLauncher
 
         public static bool LaunchElectron(string baseDir, string extraArgs = null)
         {
+            // 1. If Urban Flow.vbs exists in baseDir or its parent, launch via wscript.exe (SAC-compliant unified runner)
+            string vbs = Path.Combine(baseDir, "Urban Flow.vbs");
+            if (!File.Exists(vbs) && Directory.GetParent(baseDir) != null)
+            {
+                vbs = Path.Combine(Directory.GetParent(baseDir).FullName, "Urban Flow.vbs");
+            }
+            if (File.Exists(vbs))
+            {
+                string targetDir = Path.GetDirectoryName(vbs);
+                string wscript = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "wscript.exe");
+                ProcessStartInfo psi = new ProcessStartInfo(wscript, "\"" + vbs + "\"");
+                psi.WorkingDirectory = targetDir;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                return true;
+            }
+
             string electronExe, frontendDir;
-            if (!LocateElectron(baseDir, out electronExe, out frontendDir))
+            if (LocateElectron(baseDir, out electronExe, out frontendDir))
             {
-                return false;
+                try
+                {
+                    UnblockFile(electronExe);
+
+                    try
+                    {
+                        string nodeModules = Path.Combine(frontendDir, "node_modules");
+                        UnblockDirectory(nodeModules, "*.node");
+                        UnblockDirectory(nodeModules, "*.exe");
+                    }
+                    catch { }
+
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = electronExe;
+                    string arguments = "\"" + frontendDir + "\"";
+                    if (!string.IsNullOrWhiteSpace(extraArgs))
+                    {
+                        arguments += " " + extraArgs.Trim();
+                    }
+                    psi.Arguments = arguments;
+                    psi.WorkingDirectory = frontendDir;
+                    psi.WindowStyle = ProcessWindowStyle.Normal;
+                    psi.CreateNoWindow = false;
+                    psi.UseShellExecute = true;
+
+                    Process.Start(psi);
+                    return true;
+                }
+                catch
+                {
+                    // Fall through to failure
+                }
             }
 
-            UnblockFile(electronExe);
-
-            try
-            {
-                string nodeModules = Path.Combine(frontendDir, "node_modules");
-                UnblockDirectory(nodeModules, "*.node");
-                UnblockDirectory(nodeModules, "*.exe");
-            }
-            catch { }
-
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = electronExe;
-            string arguments = "\"" + frontendDir + "\"";
-            if (!string.IsNullOrWhiteSpace(extraArgs))
-            {
-                arguments += " " + extraArgs.Trim();
-            }
-            psi.Arguments = arguments;
-            psi.WorkingDirectory = frontendDir;
-            psi.WindowStyle = ProcessWindowStyle.Normal;
-            psi.CreateNoWindow = false;
-            psi.UseShellExecute = true;
-
-            Process.Start(psi);
-            return true;
+            return false;
         }
 
         [STAThread]
@@ -278,6 +352,22 @@ namespace UrbanFlowLauncher
                         UnblockFile(currentExe);
                     }
                     catch { }
+
+                    // 1. If Urban Flow.vbs exists in appDir or its parent, launch via wscript.exe (SAC-compliant unified runner)
+                    string vbsPath = Path.Combine(appDir, "Urban Flow.vbs");
+                    if (!File.Exists(vbsPath) && Directory.GetParent(appDir) != null)
+                    {
+                        vbsPath = Path.Combine(Directory.GetParent(appDir).FullName, "Urban Flow.vbs");
+                    }
+                    if (File.Exists(vbsPath))
+                    {
+                        string wscript = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "wscript.exe");
+                        ProcessStartInfo psi = new ProcessStartInfo(wscript, "\"" + vbsPath + "\"");
+                        psi.WorkingDirectory = Path.GetDirectoryName(vbsPath);
+                        psi.UseShellExecute = true;
+                        Process.Start(psi);
+                        return;
+                    }
 
                     string electronExe, workingDir;
                     if (!LocateElectron(appDir, out electronExe, out workingDir))

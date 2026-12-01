@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Urban Flow - Git Hooks Setup
-Copyright (c) 2026 Harsh Aggarwal. All rights reserved.
+Copyright (c) 2026 Urban Flow. All rights reserved.
 """
 import shutil
 from pathlib import Path
@@ -11,7 +11,7 @@ HOOK_SRC = ROOT / ".git" / "hooks" / "pre-commit"
 
 HOOK_CONTENT = """#!/bin/sh
 # Urban Flow - Automated Pre-Commit Copyright Enforcer
-# Copyright (c) 2026 Harsh Aggarwal. All rights reserved.
+# Copyright (c) 2026 Urban Flow. All rights reserved.
 
 PYTHON_EXE=""
 if [ -f "backend/python/python.exe" ]; then

@@ -1,10 +1,10 @@
 /*
  * Urban Flow - Adaptive Traffic Signal System
- * Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+ * Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
  *
- * Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+ * Original Author & Sole Intellectual Property Owner: Urban Flow
  * Any additions, modifications, or contributed files to this project automatically
- * and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+ * and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
  */
 
 const { app, BrowserWindow, protocol, shell, net, ipcMain, session, dialog } = require('electron');
@@ -61,8 +61,8 @@ try {
   app.setAboutPanelOptions({
     applicationName: 'Urban Flow',
     applicationVersion: '1.0.0',
-    copyright: 'Copyright © 2026 Harsh Aggarwal. All rights reserved.',
-    authors: ['Harsh Aggarwal <aggarwalharsh663@gmail.com>'],
+    copyright: 'Copyright © 2026 Urban Flow. All rights reserved.',
+    authors: ['Urban Flow <aggarwalharsh663@gmail.com>'],
     website: 'https://github.com/aggarwalharsh663/Urban-Flow',
   });
 } catch (e) {}

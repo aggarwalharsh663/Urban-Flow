@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Urban Flow - Automated Copyright & IP Assignment Enforcer
-Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 
-Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+Original Author & Sole Intellectual Property Owner: Urban Flow
 Any additions, modifications, or contributed files to this project automatically
-and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 """
 
 import os
@@ -14,7 +14,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
-AUTHOR = "Harsh Aggarwal"
+AUTHOR = "Urban Flow"
 EMAIL = "aggarwalharsh663@gmail.com"
 YEAR = "2026"
 
@@ -136,7 +136,7 @@ def main():
                 if process_file(fpath):
                     updated_count += 1
 
-    print(f"\nCompleted. Protected {updated_count} files with Harsh Aggarwal's copyright.")
+    print(f"\nCompleted. Protected {updated_count} files with {AUTHOR}'s copyright.")
 
 if __name__ == "__main__":
     main()

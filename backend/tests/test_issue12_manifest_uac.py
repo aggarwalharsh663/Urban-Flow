@@ -1,9 +1,9 @@
 # Urban Flow - Adaptive Traffic Signal System
-# Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 #
-# Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+# Original Author & Sole Intellectual Property Owner: Urban Flow
 # Any additions, modifications, or contributed files to this project automatically
-# and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 from __future__ import annotations
 
@@ -95,10 +95,16 @@ def test_urban_flow_exe_contains_embedded_manifest_with_as_invoker():
         if not csc.is_file():
             csc = Path(r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe")
         if csc.is_file():
-            subprocess.run([str(csc), "/target:winexe", "/win32manifest:app.manifest", f"/out:{URBAN_FLOW_EXE.name}", "launcher.cs"], cwd=str(REPO_ROOT), check=False)
-
-    if not URBAN_FLOW_EXE.is_file():
-        pytest.skip(f"Urban Flow.exe not found at {URBAN_FLOW_EXE} and csc.exe compiler not available")
+            comp_res = subprocess.run(
+                [str(csc), "/target:winexe", "/win32manifest:app.manifest", f"/out:{URBAN_FLOW_EXE.name}", "launcher.cs"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert comp_res.returncode == 0, f"Compilation of launcher.cs failed:\n{comp_res.stderr}\n{comp_res.stdout}"
+        else:
+            pytest.skip(f"Urban Flow.exe not found at {URBAN_FLOW_EXE} and csc.exe compiler not available")
 
     assert URBAN_FLOW_EXE.is_file(), f"Urban Flow.exe not found at {URBAN_FLOW_EXE}"
 

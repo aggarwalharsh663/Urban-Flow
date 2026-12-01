@@ -1,10 +1,10 @@
 /*
  * Urban Flow - Adaptive Traffic Signal System
- * Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+ * Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
  *
- * Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+ * Original Author & Sole Intellectual Property Owner: Urban Flow
  * Any additions, modifications, or contributed files to this project automatically
- * and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+ * and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
  */
 
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
@@ -1685,7 +1685,7 @@ export default function App() {
       </div>
 
       <div className="footer-copyright">
-        Copyright © 2026 Harsh Aggarwal &lt;aggarwalharsh663@gmail.com&gt;. All rights reserved. Original Author & Sole Intellectual Property Owner: Harsh Aggarwal.
+        Copyright © 2026 Urban Flow &lt;aggarwalharsh663@gmail.com&gt;. All rights reserved. Original Author & Sole Intellectual Property Owner: Urban Flow.
       </div>
     </footer>
   </div>;

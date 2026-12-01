@@ -2,8 +2,8 @@
   "name": "urban-flow",
   "version": "1.0.0",
   "description": "Urban Flow - Adaptive Traffic Signal System",
-  "author": "Harsh Aggarwal <aggarwalharsh663@gmail.com>",
-  "copyright": "Copyright (c) 2026 Harsh Aggarwal. All rights reserved.",
+  "author": "Urban Flow <aggarwalharsh663@gmail.com>",
+  "copyright": "Copyright (c) 2026 Urban Flow. All rights reserved.",
   "license": "SEE LICENSE IN ../LICENSE",
   "private": true,
   "main": "electron/main.cjs",
@@ -76,7 +76,7 @@
     "tw-animate-css": "^1.3.4",
     "vaul": "^1.1.2",
     "vite-tsconfig-paths": "^6.0.2",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.32.0",
@@ -100,7 +100,7 @@
     "prettier": "^3.7.3",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.56.1",
-    "vite": "8.1.5",
+    "vite": "^8.4.0",
     "vitest": "^4.1.10",
     "wait-on": "^9.5.1"
   },

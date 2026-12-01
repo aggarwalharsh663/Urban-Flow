@@ -1,14 +1,14 @@
 # Urban Flow — Remote Development & Cloud Architecture Guide
 <!--
   Urban Flow - Adaptive Traffic Signal System
-  Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+  Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 
-  Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+  Original Author & Sole Intellectual Property Owner: Urban Flow
   Any additions, modifications, or contributed files to this project automatically
-  and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+  and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 -->
 
-This document outlines how **Harsh Aggarwal** can develop, test, debug, and build **Urban Flow** remotely from any device (phone, tablet, iPad, Chromebook, or another PC) **even when the primary laptop is completely powered off**.
+This document outlines how **Urban Flow** can develop, test, debug, and build **Urban Flow** remotely from any device (phone, tablet, iPad, Chromebook, or another PC) **even when the primary laptop is completely powered off**.
 
 ---
 
@@ -148,7 +148,7 @@ When you modify code from GitHub Codespaces or your phone:
 
 ## 5. Operating Standards & Security Policies
 
-- **Copyright Integrity:** Every created or edited file must carry Harsh Aggarwal's copyright header.
+- **Copyright Integrity:** Every created or edited file must carry Urban Flow's copyright header.
 - **Verification Rule:** Before merging or deploying changes, ensure the test suite is 100% green:
   ```bash
   pytest backend/tests

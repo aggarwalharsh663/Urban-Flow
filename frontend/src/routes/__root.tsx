@@ -1,10 +1,10 @@
 /*
  * Urban Flow - Adaptive Traffic Signal System
- * Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+ * Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
  *
- * Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+ * Original Author & Sole Intellectual Property Owner: Urban Flow
  * Any additions, modifications, or contributed files to this project automatically
- * and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+ * and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
  */
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -124,7 +124,7 @@ function NotFoundComponent() {
             fontFamily: 'var(--font-mono, "JetBrains Mono", monospace)',
           }}
         >
-          UrbanFlow Adaptive Traffic Signal System · Copyright © 2026 Harsh Aggarwal
+          UrbanFlow Adaptive Traffic Signal System · Copyright © 2026 Urban Flow
         </div>
       </div>
     </div>
@@ -323,7 +323,7 @@ function ErrorComponent({ error, reset }: ErrorComponentProps) {
             fontFamily: 'var(--font-mono, "JetBrains Mono", monospace)',
           }}
         >
-          UrbanFlow Adaptive Traffic Signal System · Copyright © 2026 Harsh Aggarwal
+          UrbanFlow Adaptive Traffic Signal System · Copyright © 2026 Urban Flow
         </div>
       </div>
     </div>
@@ -344,9 +344,9 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       {
         name: "keywords",
         content:
-          "traffic signals, computer vision, YOLOv8, adaptive signal timing, traffic management, OpenCV, intersection optimization, smart city, Harsh Aggarwal",
+          "traffic signals, computer vision, YOLOv8, adaptive signal timing, traffic management, OpenCV, intersection optimization, smart city, Urban Flow",
       },
-      { name: "author", content: "Harsh Aggarwal <aggarwalharsh663@gmail.com>" },
+      { name: "author", content: "Urban Flow <aggarwalharsh663@gmail.com>" },
       { name: "theme-color", content: "#07111f" },
       { name: "robots", content: "index, follow" },
       { property: "og:title", content: "UrbanFlow — Adaptive Traffic Signal System" },

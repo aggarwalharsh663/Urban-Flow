@@ -1,9 +1,9 @@
 # Urban Flow - Adaptive Traffic Signal System
-# Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 #
-# Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+# Original Author & Sole Intellectual Property Owner: Urban Flow
 # Any additions, modifications, or contributed files to this project automatically
-# and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from security_config import (
@@ -63,6 +64,7 @@ from security_config import (
     cleanup_storage,
     get_allowed_hosts,
     get_allowed_origins,
+    get_or_create_api_token,
     get_token_scopes,
     read_report_atomic,
     sanitize_junction_name,
@@ -241,6 +243,8 @@ async def require_auth(
         parts = authorization.strip().split()
         if len(parts) == 2 and parts[0].lower() == "bearer":
             candidate = parts[1]
+    if not candidate and request.cookies.get("urban_flow_token"):
+        candidate = request.cookies.get("urban_flow_token")
 
     if not candidate or not verify_api_token(candidate):
         LOGGER.warning("Authentication failure for %s %s from %s", request.method, request.url.path, request.client.host if request.client else "unknown")
@@ -445,6 +449,7 @@ async def serve_upload(
       1. Header authentication (X-API-Token or Bearer token) with read scope, or
       2. Short-lived HMAC media ticket via query parameter for safe web <img> rendering (R2).
     """
+    enforce_rate_limit(request, category="general")
     # Strict filename format check first: only media extensions are eligible (R3)
     pattern = r"^[a-zA-Z0-9_-]+(\.(jpg|jpeg|png|mp4|avi))$"
     match = re.match(pattern, filename.lower())
@@ -509,18 +514,21 @@ def health(
     Unauthenticated probes receive minimal status without disclosing internals.
     Authenticated requests receive complete diagnostics and safe storage metrics.
     """
+    enforce_rate_limit(request, category="general")
     warmup_model(async_mode=True)
     token = x_api_token
     if not token and authorization:
         parts = authorization.strip().split()
         if len(parts) == 2 and parts[0].lower() == "bearer":
             token = parts[1]
+    if not token and request.cookies.get("urban_flow_token"):
+        token = request.cookies.get("urban_flow_token")
 
     if not token or not verify_api_token(token):
         return {
             "app": "urban_flow",
-            "author": "Harsh Aggarwal",
-            "copyright": "Copyright (c) 2026 Harsh Aggarwal. All rights reserved.",
+            "author": "Urban Flow",
+            "copyright": "Copyright (c) 2026 Urban Flow. All rights reserved.",
             "status": "ok",
             "privacy_mode": "local_default",
             "storage": "local",
@@ -530,8 +538,8 @@ def health(
     gem = get_gemini_status()
     return {
         "app": "urban_flow",
-        "author": "Harsh Aggarwal",
-        "copyright": "Copyright (c) 2026 Harsh Aggarwal. All rights reserved.",
+        "author": "Urban Flow",
+        "copyright": "Copyright (c) 2026 Urban Flow. All rights reserved.",
         "status": "ok",
         "computer_vision_ready": det["computer_vision_ready"],
         "missing_dependencies": det.get("missing_dependencies", []),
@@ -544,14 +552,16 @@ def health(
 
 
 @app.get("/api/copyright")
-def get_copyright_info() -> dict:
+def get_copyright_info(request: Request = None) -> dict:
+    if request:
+        enforce_rate_limit(request, category="general")
     return {
         "project": "Urban Flow",
-        "author": "Harsh Aggarwal",
+        "author": "Urban Flow",
         "email": "aggarwalharsh663@gmail.com",
-        "copyright": "Copyright (c) 2026 Harsh Aggarwal. All rights reserved.",
+        "copyright": "Copyright (c) 2026 Urban Flow. All rights reserved.",
         "license": "Urban Flow Proprietary License - Irrevocable Contributor IP Assignment",
-        "terms": "All additions, modifications, or contributed files automatically vest sole copyright in Harsh Aggarwal.",
+        "terms": "All additions, modifications, or contributed files automatically vest sole copyright in Urban Flow.",
     }
 
 
@@ -929,6 +939,8 @@ def get_report(
     if not report_id.isalnum():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid report ID.")
     report_path = REPORT_DIR / f"{report_id}.json"
+    if not is_path_contained(REPORT_DIR, report_path):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     if not report_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
     return read_report_atomic(report_path)
@@ -945,6 +957,8 @@ def update_report_cycle(
     if not report_id.isalnum():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid report ID.")
     report_path = REPORT_DIR / f"{report_id}.json"
+    if not is_path_contained(REPORT_DIR, report_path):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     if not report_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
 
@@ -982,6 +996,8 @@ def update_report_counts(
     if not report_id.isalnum():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid report ID.")
     report_path = REPORT_DIR / f"{report_id}.json"
+    if not is_path_contained(REPORT_DIR, report_path):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     if not report_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
 
@@ -1022,3 +1038,57 @@ def get_directions(
 ) -> dict:
     enforce_rate_limit(request, category="general")
     return {"directions": list(DIRECTIONS)}
+
+
+# --- Static Frontend SPA Mounting (Single-Process & Smart App Control Compliant Mode) ---
+_frontend_candidates = [
+    Path(__file__).resolve().parent.parent / "frontend" / "dist" / "client",
+    Path(os.getenv("LOCALAPPDATA", "")) / "Programs" / "Urban Flow" / "frontend" / "dist" / "client",
+]
+FRONTEND_DIST_DIR = next((p for p in _frontend_candidates if p.is_dir()), None)
+
+if FRONTEND_DIST_DIR:
+    _assets_dir = FRONTEND_DIST_DIR / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="frontend_assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa_frontend(request: Request, full_path: str):
+        enforce_rate_limit(request, category="general")
+        # Allow API routes and uploads to 404 cleanly without returning index.html
+        clean_path = full_path.lstrip("/")
+        if clean_path.startswith("api/") or clean_path.startswith("uploads/"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+
+        # Only root / or index.html serves the single page app shell
+        if clean_path in {"", "index.html"}:
+            index_file = FRONTEND_DIST_DIR / "index.html"
+            if index_file.is_file():
+                response = FileResponse(index_file)
+                try:
+                    token = get_or_create_api_token()
+                    response.set_cookie(
+                        key="urban_flow_token",
+                        value=token,
+                        httponly=True,
+                        samesite="strict",
+                        secure=False,
+                        path="/",
+                    )
+                except Exception:
+                    pass
+                return response
+
+        # Static file check (favicon.ico, logo images, robots.txt, assets/*, etc.)
+        if clean_path:
+            static_file = (FRONTEND_DIST_DIR / clean_path).resolve()
+            try:
+                # Ensure path traversal cannot escape FRONTEND_DIST_DIR
+                if FRONTEND_DIST_DIR.resolve() in static_file.parents or static_file == FRONTEND_DIST_DIR.resolve():
+                    if static_file.is_file() and not static_file.name.endswith(".html"):
+                        return FileResponse(static_file)
+            except Exception:
+                pass
+
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page not found")
+

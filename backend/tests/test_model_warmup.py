@@ -1,9 +1,9 @@
 # Urban Flow - Adaptive Traffic Signal System
-# Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 #
-# Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+# Original Author & Sole Intellectual Property Owner: Urban Flow
 # Any additions, modifications, or contributed files to this project automatically
-# and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 import pytest
 from fastapi.testclient import TestClient
@@ -42,6 +42,6 @@ def test_unauthenticated_health_triggers_warmup_without_schema_leak():
         "status": "ok",
         "privacy_mode": "local_default",
         "storage": "local",
-        "author": "Harsh Aggarwal",
-        "copyright": "Copyright (c) 2026 Harsh Aggarwal. All rights reserved.",
+        "author": "Urban Flow",
+        "copyright": "Copyright (c) 2026 Urban Flow. All rights reserved.",
     }

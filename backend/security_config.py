@@ -1,9 +1,9 @@
 # Urban Flow - Adaptive Traffic Signal System
-# Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 #
-# Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+# Original Author & Sole Intellectual Property Owner: Urban Flow
 # Any additions, modifications, or contributed files to this project automatically
-# and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 """
 Centralized Security Configuration and Enforcement for Urban Flow.
@@ -673,6 +673,10 @@ class SlidingWindowRateLimiter:
         Check if request is permitted.
         Returns (is_allowed, retry_after_seconds).
         """
+        if not isinstance(client_key, str) or not client_key:
+            client_key = "unknown"
+        client_key = client_key[:128]
+
         now = time.time()
         window_start = now - window_seconds
 
@@ -749,6 +753,10 @@ class ProcessSharedRateLimiter:
             self._use_fallback = True
 
     def is_allowed(self, client_key: str, max_requests: int, window_seconds: float) -> tuple[bool, int]:
+        if not isinstance(client_key, str) or not client_key:
+            client_key = "unknown"
+        client_key = client_key[:128]
+
         if self._use_fallback:
             return self._fallback.is_allowed(client_key, max_requests, window_seconds)
 

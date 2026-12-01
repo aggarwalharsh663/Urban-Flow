@@ -1,9 +1,9 @@
 # Urban Flow - Adaptive Traffic Signal System
-# Copyright (c) 2026 Harsh Aggarwal <aggarwalharsh663@gmail.com>. All rights reserved.
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
 #
-# Original Author & Sole Intellectual Property Owner: Harsh Aggarwal
+# Original Author & Sole Intellectual Property Owner: Urban Flow
 # Any additions, modifications, or contributed files to this project automatically
-# and irrevocably vest all copyright and intellectual property rights solely in Harsh Aggarwal.
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 from __future__ import annotations
 
@@ -115,8 +115,8 @@ def handle_health(data: dict) -> dict:
     gem = get_gemini_status()
     return {
         "app": "urban_flow",
-        "author": "Harsh Aggarwal",
-        "copyright": "Copyright (c) 2026 Harsh Aggarwal. All rights reserved.",
+        "author": "Urban Flow",
+        "copyright": "Copyright (c) 2026 Urban Flow. All rights reserved.",
         "status": "ok",
         "computer_vision_ready": det["computer_vision_ready"],
         "missing_dependencies": det.get("missing_dependencies", []),
@@ -131,11 +131,11 @@ def handle_health(data: dict) -> dict:
 def handle_copyright(data: dict) -> dict:
     return {
         "project": "Urban Flow",
-        "author": "Harsh Aggarwal",
+        "author": "Urban Flow",
         "email": "aggarwalharsh663@gmail.com",
-        "copyright": "Copyright (c) 2026 Harsh Aggarwal. All rights reserved.",
+        "copyright": "Copyright (c) 2026 Urban Flow. All rights reserved.",
         "license": "Urban Flow Proprietary License - Irrevocable Contributor IP Assignment",
-        "terms": "All additions, modifications, or contributed files automatically vest sole copyright in Harsh Aggarwal.",
+        "terms": "All additions, modifications, or contributed files automatically vest sole copyright in Urban Flow.",
     }
 
 
