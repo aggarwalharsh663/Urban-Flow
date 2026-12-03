@@ -52,6 +52,7 @@ try:
         VEHICLE_CLASSES,
         _available_model_path,
         _get_model,
+        _intersection_over_union,
         _is_duplicate_or_enclosed,
         configure_pytorch_threads,
         get_inference_lock,
@@ -75,6 +76,7 @@ except ImportError:
         VEHICLE_CLASSES,
         _available_model_path,
         _get_model,
+        _intersection_over_union,
         _is_duplicate_or_enclosed,
         configure_pytorch_threads,
         get_inference_lock,
@@ -125,6 +127,20 @@ JUNCTION_VIDEO_SAMPLE_FPS = _env_float("URBANFLOW_JUNCTION_SAMPLE_FPS", 3.0, 0.5
 JUNCTION_VIDEO_MAX_FRAMES = _env_int("URBANFLOW_JUNCTION_MAX_FRAMES", 48, 4, 180)
 
 DIRECTIONS = ("North", "South", "East", "West")
+
+# Crowded queues: riders on motorcycles are often detected inside the box of a nearby
+# auto-rickshaw or car. They are separate vehicles and must not be dropped as "enclosed".
+VIDEO_MIN_CONFIDENCE = 0.12
+CLASS_MIN_CONFIDENCE = {"motorcycle": 0.12, "car": 0.15, "truck": 0.20, "bus": 0.20}
+
+
+def _is_same_vehicle(cand: dict, prev: dict) -> bool:
+    """True when two detections in one frame describe the same physical vehicle."""
+    a, b = cand["box"], prev["box"]
+    if cand["class"] != prev["class"] and "motorcycle" in (cand["class"], prev["class"]):
+        # A bike overlapping a car/auto is a separate vehicle unless the boxes nearly coincide
+        return _intersection_over_union(a, b) > 0.6
+    return _is_duplicate_or_enclosed(a, b)
 
 
 def validate_decoded_frame(
@@ -621,8 +637,8 @@ class CentroidIoUTracker:
             current_stationary += 1
 
         if self.zone is not None:
-            # Queue = vehicles behind the stop line that are (nearly) standing still in this frame
-            slow = 0.03 * diag  # px per second
+            # Queue = vehicles behind the stop line that are standing still / creeping (< 1.2% diag/s)
+            slow = 0.012 * diag  # px per second
             in_zone_queue = 0
             for tr in self.tracks.values():
                 if tr.disappeared:
@@ -1040,7 +1056,9 @@ def analyse_directional_video_clip(
                     infer_frames,
                     verbose=False,
                     classes=DETECTION_CLASS_IDS,
-                    conf=0.10,
+                    conf=VIDEO_MIN_CONFIDENCE,
+                    iou=0.45,
+                    max_det=300,
                     imgsz=VIDEO_INFERENCE_IMGSZ,
                     batch=len(infer_frames),
                 )
@@ -1054,6 +1072,8 @@ def analyse_directional_video_clip(
                 cls_id = int(b.cls[0].item())
                 raw_label = res.names[cls_id]
                 conf = float(b.conf[0].item())
+                if conf < CLASS_MIN_CONFIDENCE.get(raw_label, 0.20):
+                    continue
                 box = [int(round(float(v) / infer_scale)) for v in b.xyxy[0].tolist()]
 
                 # Avoid pedestrians (class 0)
@@ -1098,7 +1118,7 @@ def analyse_directional_video_clip(
             # Suppress duplicates
             accepted_frame_dets = []
             for cand in sorted(frame_candidates, key=lambda item: item["confidence"], reverse=True):
-                if any(_is_duplicate_or_enclosed(cand["box"], prev["box"]) for prev in accepted_frame_dets):
+                if any(_is_same_vehicle(cand, prev) for prev in accepted_frame_dets):
                     continue
                 accepted_frame_dets.append(cand)
 

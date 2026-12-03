@@ -26,3 +26,13 @@ def test_non_ascii_token_is_rejected_not_crashing():
 def test_ipc_rejects_non_ascii_token_cleanly():
     ok, err = ipc_worker.verify_ipc_auth({"action": "health", "token": "töken☃"})
     assert ok is False and "Unauthorized" in err
+
+
+def test_motorcycle_next_to_car_is_not_dropped_as_duplicate():
+    from services.video_tracker import _is_same_vehicle
+    car = {"box": [100, 100, 300, 260], "class": "car"}
+    bike_inside = {"box": [150, 160, 215, 255], "class": "motorcycle"}
+    assert _is_same_vehicle(bike_inside, car) is False
+    # genuinely the same object detected twice as the same class is still merged
+    car_dup = {"box": [105, 102, 298, 258], "class": "car"}
+    assert _is_same_vehicle(car_dup, car) is True

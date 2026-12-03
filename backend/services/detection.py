@@ -39,9 +39,9 @@ except ImportError:
 logger = logging.getLogger("urban_flow.detection")
 
 MODEL_FILES = (
-    "yolov8n.pt",
     "yolov8s.pt",
     "yolov8m.pt",
+    "yolov8n.pt",
 )
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck"}
 # COCO class IDs: 0: person, 2: car, 3: motorcycle, 5: bus, 7: truck, 67: cell phone
