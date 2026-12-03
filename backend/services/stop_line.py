@@ -60,11 +60,11 @@ def _stripe_components(img: np.ndarray) -> np.ndarray:
 
 
 def _zebra_candidates(img: np.ndarray, iterations: int = 500, seed: int = 1) -> list[dict]:
-    """RANSAC over stripe blobs: rows of >= 6 evenly spaced, equal-height stripes."""
+    """RANSAC over stripe blobs: rows of >= 4 evenly spaced, equal-height stripes."""
     h, w = img.shape[:2]
     comps = _stripe_components(img)
     found: list[dict] = []
-    if len(comps) < 6:
+    if len(comps) < 4:
         return found
     rng = np.random.default_rng(seed)
     seen: set[tuple] = set()
@@ -73,19 +73,19 @@ def _zebra_candidates(img: np.ndarray, iterations: int = 500, seed: int = 1) -> 
         if abs(comps[j, 0] - comps[i, 0]) < 5:
             continue
         slope = (comps[j, 1] - comps[i, 1]) / (comps[j, 0] - comps[i, 0])
-        if abs(slope) > 0.3:
+        if abs(slope) > 0.18:
             continue
         dist = np.abs(comps[:, 1] - (comps[i, 1] + slope * (comps[:, 0] - comps[i, 0])))
         inliers = np.where(dist < 0.45 * np.maximum(comps[:, 5], 5))[0]
         key = tuple(inliers.tolist())
-        if len(inliers) < 6 or key in seen:
+        if len(inliers) < 4 or key in seen:
             continue
         seen.add(key)
         rows = comps[inliers]
         rows = rows[np.argsort(rows[:, 0])]
         hm = np.median(rows[:, 5])
         rows = rows[np.abs(rows[:, 5] - hm) < 0.5 * hm]
-        if len(rows) < 6:
+        if len(rows) < 4:
             continue
         gaps = np.diff(rows[:, 0])
         base = float(np.percentile(gaps, 35))
@@ -103,11 +103,11 @@ def _zebra_candidates(img: np.ndarray, iterations: int = 500, seed: int = 1) -> 
                 cur = [k + 1]
         chains.append(cur)
         chain = max(chains, key=len)
-        if len(chain) < 6:
+        if len(chain) < 4:
             continue
         rows = rows[chain]
         unit_gaps = int(np.sum(np.abs(np.diff(rows[:, 0]) / base - 1) < 0.3))
-        if unit_gaps < 4 or base > 5 * np.median(rows[:, 4]) + 10:
+        if unit_gaps < 2 or base > 5 * np.median(rows[:, 4]) + 10:
             continue
         bottom = np.polyfit(rows[:, 0], rows[:, 3] + rows[:, 5], 1)
         found.append({
@@ -175,8 +175,12 @@ def detect_stop_line(frames: Sequence[np.ndarray], y_range: tuple[float, float] 
 def zone_from_stop_line(slope: float, intercept: float, width: int, height: int) -> np.ndarray:
     """Everything below (nearer the camera than) the stop line, across the whole frame width."""
     tol = STOP_LINE_TOLERANCE * height
-    y_left = float(np.clip(intercept - tol, 0, height - 2))
-    y_right = float(np.clip(slope * width + intercept - tol, 0, height - 2))
+    # Clamp slope so a tilted zebra fit never shoots up into the cross-street on one side
+    clamped_slope = float(np.clip(slope, -0.12, 0.12))
+    y_mid = slope * (width / 2.0) + intercept
+    adj_intercept = y_mid - clamped_slope * (width / 2.0)
+    y_left = float(np.clip(adj_intercept - tol, 0, height - 2))
+    y_right = float(np.clip(clamped_slope * width + adj_intercept - tol, 0, height - 2))
     return np.array([[0, y_left], [width, y_right], [width, height], [0, height]], dtype=np.float32)
 
 
