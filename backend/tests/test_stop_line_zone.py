@@ -113,6 +113,19 @@ def test_fallback_line_when_no_zebra_visible():
     zone, src = resolve_counting_zone(CameraGeometry(stop_line_y=0.5), plain, W, H)
     assert src == "fallback"
     assert point_in_zone(zone, 640, 500) and not point_in_zone(zone, 640, 300)
+    # Must cover only the monitored approach side (left of median_x=0.60), excluding opposite carriageway
+    assert not point_in_zone(zone, 1000, 500)
+
+
+def test_zone_covers_only_configured_approach_side():
+    plain = [np.full((H, W, 3), 90, np.uint8)] * 3
+    left_zone, _ = resolve_counting_zone(CameraGeometry(median_x=0.55, approach_side="left"), plain, W, H)
+    assert point_in_zone(left_zone, 400, 550)
+    assert not point_in_zone(left_zone, 900, 550)
+
+    right_zone, _ = resolve_counting_zone(CameraGeometry(median_x=0.55, approach_side="right"), plain, W, H)
+    assert point_in_zone(right_zone, 900, 550)
+    assert not point_in_zone(right_zone, 400, 550)
 
 
 def test_sample_camera_config_is_valid():
