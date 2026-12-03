@@ -187,9 +187,15 @@ def test_optimal_assignment_beats_greedy():
 def test_dense_queue_no_id_swaps():
     tracker = CentroidIoUTracker(geometry=CameraGeometry(filters_enabled=False))
     shape = (720, 1280)
+    expected_ids = None
     for t in range(6):
         dets = [_det(200 + 90 * i, 400 + 10 * t) for i in range(6)]
         tracker.update(dets, 0.5 * t, shape)
+        current_ids = [d["_track_id"] for d in dets]
+        if expected_ids is None:
+            expected_ids = current_ids
+        else:
+            assert current_ids == expected_ids
     assert len(tracker.all_tracks()) == 6
 
 
