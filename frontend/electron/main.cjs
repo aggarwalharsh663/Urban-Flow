@@ -615,7 +615,12 @@ if (ipcMain) {
     if (data && JSON.stringify(data).length > 5 * 1024 * 1024) {
       throw new Error('IPC request payload exceeds maximum limit of 5 MB.');
     }
-    const actionTimeout = action.startsWith('analyse') ? 180000 : (action === 'simulate' ? 60000 : 30000);
+    // Whole-clip video tracking takes longer than single-frame analysis did.
+    const actionTimeout = action === 'analyse-multi-video'
+      ? 600000
+      : action === 'analyse-video'
+        ? 330000
+        : action.startsWith('analyse') ? 180000 : (action === 'simulate' ? 60000 : 30000);
     return sendIpcRequest(action, data || {}, actionTimeout, requiredScope);
   });
 }
@@ -851,15 +856,13 @@ function registerProtocolHandler() {
         }
 
         try {
-          const useCloudAi = formData.get('use_cloud_ai') === 'true';
           const result = await sendIpcRequest(isVideo ? 'analyse-video' : 'analyse-image', {
             file_path: tempPath,
             junction_name: (formData.get('junction_name') || '').trim() || null,
             green_budget: Math.max(40, Math.min(600, Number(formData.get('green_budget')) || 120)),
             yellow_seconds: Math.max(1, Math.min(10, Number(formData.get('yellow_seconds')) || 3)),
             all_red_seconds: Math.max(0, Math.min(10, Number(formData.get('all_red_seconds')) || 0)),
-            use_cloud_ai: useCloudAi,
-          }, isVideo ? 60000 : 30000, 'inference:write');
+          }, isVideo ? 330000 : 30000, 'inference:write'); // whole-clip video tracking needs more than the old single-frame 60 s
 
           return new Response(JSON.stringify(result), {
             headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),

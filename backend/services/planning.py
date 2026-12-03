@@ -45,7 +45,7 @@ def calculate_green_times(
         if val > MAX_VEHICLE_COUNT:
             raise ValueError(f"Vehicle count for {direction} ({val}) exceeds maximum limit ({MAX_VEHICLE_COUNT}).")
 
-    green_budget = max(40, min(600, int(green_budget)))
+    green_budget = max(20, min(600, int(green_budget)))
     min_floor = max(5, int(green_budget * 0.10))
     max_cap = min(int(green_budget * 0.65), green_budget - (len(DIRECTIONS) - 1) * min_floor)
 
@@ -113,14 +113,22 @@ def create_signal_plan(
     all_red_seconds: int = DEFAULT_ALL_RED_SECONDS,
 ) -> dict:
     junction_name = sanitize_junction_name(junction_name)
-    green_budget = max(40, min(600, int(green_budget)))
+    cycle_budget = max(40, min(600, int(green_budget)))
     yellow_seconds = max(1, min(10, int(yellow_seconds)))
     all_red_seconds = max(0, min(10, int(all_red_seconds)))
+    clearance_total = (yellow_seconds + all_red_seconds) * len(DIRECTIONS)
+    min_green_total = len(DIRECTIONS) * 5
+    if cycle_budget < clearance_total + min_green_total:
+        raise ValueError(
+            f"Cycle budget ({cycle_budget}s) is too small to accommodate {clearance_total}s of "
+            f"yellow/all-red clearance plus the {min_green_total}s minimum green allocation."
+        )
+    effective_green_budget = cycle_budget - clearance_total
 
-    green_times = calculate_green_times(counts, green_budget=green_budget)
+    green_times = calculate_green_times(counts, green_budget=effective_green_budget)
     busiest = max(DIRECTIONS, key=lambda direction: (counts[direction], -DIRECTIONS.index(direction)))
     total_green = sum(green_times.values())
-    total_full_cycle = total_green + (yellow_seconds + all_red_seconds) * len(DIRECTIONS)
+    total_full_cycle = total_green + clearance_total
 
     red_times = {
         direction: max(

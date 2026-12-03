@@ -107,12 +107,11 @@ MAX_VIDEO_HEIGHT = 2160
 # Input Limits
 MAX_JUNCTION_NAME_LENGTH = 100
 MAX_VEHICLE_COUNT = 10_000
-MAX_GEMINI_DETECTIONS = 500
 
 # Concurrency & Timeouts
 MAX_CONCURRENT_INFERENCES = 2
 INFERENCE_TIMEOUT_SECONDS_IMAGE = 45
-INFERENCE_TIMEOUT_SECONDS_VIDEO = 90
+INFERENCE_TIMEOUT_SECONDS_VIDEO = 300  # whole-clip tracking (was 90 s for a single frame)
 
 # Storage Retention & Cleanup
 UPLOAD_RETENTION_HOURS = 24
@@ -318,13 +317,25 @@ def get_or_create_api_token() -> str:
         return _api_token_cache
 
 
+def safe_equals(a: Optional[str], b: Optional[str]) -> bool:
+    """Constant-time string comparison that never raises on non-ASCII input.
+
+    secrets.compare_digest raises TypeError for str arguments containing
+    non-ASCII characters, which would turn a bad token into a server error
+    instead of a clean rejection. Comparing UTF-8 bytes avoids that.
+    """
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return secrets.compare_digest(a.encode("utf-8", "surrogatepass"), b.encode("utf-8", "surrogatepass"))
+
+
 def verify_api_token(candidate: Optional[str]) -> bool:
     """Constant-time token verification to prevent timing attacks."""
     if not candidate:
         return False
     candidate = candidate.strip()
     expected = get_or_create_api_token().strip()
-    if secrets.compare_digest(candidate, expected):
+    if safe_equals(candidate, expected):
         return True
     # Also valid if it matches any active scoped token
     return bool(get_token_scopes(candidate))
@@ -360,12 +371,12 @@ def get_token_scopes(candidate: Optional[str]) -> set[str]:
         return set()
     candidate = candidate.strip()
     master = get_or_create_api_token().strip()
-    if secrets.compare_digest(candidate, master):
+    if safe_equals(candidate, master):
         return set(ALL_SCOPES)
 
     for scope in ALL_SCOPES:
         scoped = generate_scoped_token(scope)
-        if secrets.compare_digest(candidate, scoped):
+        if safe_equals(candidate, scoped):
             if scope in {SCOPE_REPORTS_WRITE, SCOPE_INFERENCE_WRITE, SCOPE_ADMIN}:
                 return {scope, SCOPE_READ}
             return {scope}
@@ -408,7 +419,7 @@ def verify_media_ticket(filename: str, ticket: Optional[str]) -> bool:
         master = get_or_create_api_token().encode("utf-8")
         payload = f"{filename}:{expiry}"
         expected_sig = hmac.new(master, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-        return secrets.compare_digest(sig, expected_sig)
+        return safe_equals(sig, expected_sig)
     except Exception:
         return False
 

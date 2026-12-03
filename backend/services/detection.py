@@ -508,17 +508,25 @@ def _write_annotated_frame(frame, detections: list[dict], output_path: Path) -> 
         raise RuntimeError("Could not save the annotated frame.")
 
 
-def _detect(
+def _detect_candidates(
     frame: np.ndarray,
-    output_dir: Path,
-    filename: str,
+    model=None,
     cancellation_check: Optional[Callable[[], bool]] = None,
-) -> dict:
+    imgsz: int = 1280,
+) -> tuple[list[dict], int, bool]:
+    """
+    Run YOLO on one frame and apply the junction-layout filters.
+
+    Returns (accepted_detections, pedestrians_seen, is_quad_grid). Shared by
+    still-image analysis and by every sampled frame of single-video analysis so
+    both paths count vehicles with exactly the same rules.
+    """
     if cancellation_check and cancellation_check():
         raise OperationCancelledError("Detection was cancelled before inference.")
 
     height, width = frame.shape[:2]
-    model = _get_model()
+    if model is None:
+        model = _get_model()
     is_grid = _is_quad_cctv_grid(frame)
     candidates = []
     total_pedestrians = 0
@@ -537,7 +545,7 @@ def _detect(
                 verbose=False,
                 classes=DETECTION_CLASS_IDS,
                 conf=0.08,
-                imgsz=1280,
+                imgsz=imgsz,
             )[0]
 
         if cancellation_check and cancellation_check():
@@ -613,7 +621,7 @@ def _detect(
                 verbose=False,
                 classes=DETECTION_CLASS_IDS,
                 conf=0.10,
-                imgsz=1280,
+                imgsz=imgsz,
             )[0]
 
         if cancellation_check and cancellation_check():
@@ -685,6 +693,19 @@ def _detect(
             continue
         accepted.append(cand)
 
+    return accepted, total_pedestrians, is_grid
+
+
+def _detect(
+    frame: np.ndarray,
+    output_dir: Path,
+    filename: str,
+    cancellation_check: Optional[Callable[[], bool]] = None,
+) -> dict:
+    accepted, total_pedestrians, is_grid = _detect_candidates(
+        frame, cancellation_check=cancellation_check
+    )
+
     counts = {direction: 0 for direction in DIRECTIONS}
     for det in accepted:
         counts[det["direction"]] += 1
@@ -701,9 +722,14 @@ def _detect(
         "detections": accepted,
         "pedestrians_excluded": total_pedestrians,
         "analysis_note": (
-            f"Local {Path(_available_model_path()).stem} detection optimized for {mode_text}{ped_text}."
+            f"Local {_model_label()} detection optimized for {mode_text}{ped_text}."
         ),
     }
+
+
+def _model_label() -> str:
+    path = _available_model_path()
+    return Path(path).stem if path else "YOLO"
 
 
 def analyse_image(
@@ -748,59 +774,18 @@ def analyse_video(
     output_dir: Path,
     cancellation_check: Optional[Callable[[], bool]] = None,
 ) -> dict:
+    """
+    Analyse a single junction video across its whole duration.
+
+    Frames are sampled evenly through the clip, every sampled frame goes through
+    the same detection rules as still images, and vehicles are tracked between
+    frames so each physical vehicle is counted once for the approach it entered
+    from. (Previously only the middle frame was analysed.)
+    """
     if cancellation_check and cancellation_check():
         raise OperationCancelledError("Video analysis was cancelled before opening.")
-    _get_model()
-    if cancellation_check and cancellation_check():
-        raise OperationCancelledError("Video analysis was cancelled before opening video capture.")
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
-        ext_label = video_path.suffix.upper().lstrip(".") or "video"
-        raise ValueError(f"OpenCV could not open this {ext_label} video.")
     try:
-        if cancellation_check and cancellation_check():
-            raise OperationCancelledError("Video analysis was cancelled during capture initialization.")
-        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        fps = capture.get(cv2.CAP_PROP_FPS)
-        if frame_count <= 0 or fps <= 0:
-            raise ValueError("The video does not contain readable frames.")
-
-        if cancellation_check and cancellation_check():
-            raise OperationCancelledError("Video analysis was cancelled before frame seeking.")
-
-        capture.set(cv2.CAP_PROP_POS_FRAMES, frame_count // 2)
-
-        if cancellation_check and cancellation_check():
-            raise OperationCancelledError("Video analysis was cancelled before frame reading.")
-
-        success, frame = capture.read()
-        if not success or frame is None:
-            raise ValueError("Could not read a representative frame from the video.")
-    finally:
-        capture.release()
-
-    if cancellation_check and cancellation_check():
-        raise OperationCancelledError("Video analysis was cancelled after frame decoding.")
-
-    h, w = frame.shape[:2]
-    if h > MAX_IMAGE_HEIGHT or w > MAX_IMAGE_WIDTH or (h * w) > MAX_IMAGE_PIXELS:
-        raise ValueError(f"Video frame dimensions ({w}x{h}) exceed safety limits.")
-
-    annotated_filename = f"{video_path.stem}-annotated.jpg"
-    result = _detect(frame, output_dir, annotated_filename, cancellation_check=cancellation_check)
-    if cancellation_check and cancellation_check():
-        try:
-            (output_dir / annotated_filename).unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise OperationCancelledError("Video analysis was cancelled before returning result.")
-    note = (
-        "Video analysis uses a representative middle-frame snapshot; vehicles are not tracked across frames. "
-        if result["total_count"]
-        else "No supported vehicles were detected in the representative video frame. "
-    )
-    return {
-        **result,
-        "annotated_filename": annotated_filename,
-        "analysis_note": note + result["analysis_note"],
-    }
+        from services.video_tracker import analyse_junction_video
+    except ImportError:
+        from backend.services.video_tracker import analyse_junction_video
+    return analyse_junction_video(video_path, output_dir, cancellation_check=cancellation_check)

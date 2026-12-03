@@ -36,7 +36,6 @@ describe("Issue #7: Electron Protocol & Frontend Error Standardization", () => {
         json: async () => ({
           status: "ok",
           authenticated: true,
-          geminiAvailable: false,
         }),
       })
     );

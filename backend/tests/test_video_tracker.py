@@ -225,7 +225,8 @@ def test_synthetic_video_pipeline_and_graceful_fallback(tmp_path: Path):
         source="multi_video",
     )
     assert plan["source"] == "multi_video"
-    assert sum(plan["green_times"].values()) == 120
+    assert plan["cycle"]["estimated_full_cycle_seconds"] == 120
+    assert sum(plan["green_times"].values()) + plan["yellow_seconds"] * len(DIRECTIONS) == 120
     # Every direction receives at least the minimum green floor
     for d in DIRECTIONS:
         assert plan["green_times"][d] >= 10

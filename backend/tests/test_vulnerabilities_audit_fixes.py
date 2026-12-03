@@ -98,29 +98,6 @@ def test_is_application_owned(tmp_path: Path):
     assert is_application_owned(ipc_worker.UPLOAD_DIR / "non_existent.tmp") is False
 
 
-def test_privacy_redaction_acquires_inference_lock():
-    """Verify on-device privacy redaction acquires inference lock."""
-    import numpy as np
-    from unittest.mock import MagicMock
-    import services.privacy as privacy
-
-    dummy_frame = np.zeros((100, 100, 3), dtype=np.uint8)
-    mock_model = MagicMock()
-    mock_result = MagicMock()
-    mock_box = MagicMock()
-    mock_box.cls = [MagicMock(item=lambda: 0)] # Person
-    mock_box.xyxy = [np.array([10, 10, 50, 50])]
-    mock_result.boxes = [mock_box]
-    mock_model.predict.return_value = [mock_result]
-
-    with patch("services.detection.get_inference_lock") as mock_lock_fn:
-        mock_lock = MagicMock()
-        mock_lock_fn.return_value = mock_lock
-        redacted, summary = privacy.redact_frame_for_cloud(dummy_frame, model=mock_model)
-        assert mock_lock.__enter__.called
-        assert summary["persons_redacted"] == 1
-
-
 def test_multi_video_metadata_preservation_on_update(tmp_path: Path):
     """Verify that multi-video metadata is preserved across cycle and count updates (CR-01)."""
     import ipc_worker

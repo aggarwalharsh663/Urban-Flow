@@ -87,11 +87,6 @@ from services.detection import (
 from services.video_tracker import (
     analyse_multi_directional_videos,
 )
-from services.gemini import (
-    GeminiAnalysisError,
-    analyse_with_gemini,
-    get_gemini_status,
-)
 from services.planning import (
     DEFAULT_ALL_RED_SECONDS,
     DEFAULT_GREEN_BUDGET,
@@ -120,7 +115,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Adaptive Traffic Signal System",
-    description="Deterministic traffic signal timing recommendations with local YOLO and optional Gemini analysis.",
+    description="Deterministic traffic signal timing recommendations with local YOLOv8 analysis.",
     version="1.0.0",
     docs_url="/docs" if os.getenv("URBAN_FLOW_ENV") == "development" else None,
     redoc_url="/redoc" if os.getenv("URBAN_FLOW_ENV") == "development" else None,
@@ -173,7 +168,7 @@ app.add_middleware(
     allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Token", "X-Request-ID"],
 )
 
 
@@ -212,6 +207,10 @@ async def security_middleware(request: Request, call_next):
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.path.startswith("/api/"):
+        # Reports and plans are per-user data: never let a browser or proxy cache them
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
     if "Content-Security-Policy" not in response.headers:
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
@@ -535,7 +534,6 @@ def health(
         }
 
     det = get_detection_status()
-    gem = get_gemini_status()
     return {
         "app": "urban_flow",
         "author": "Urban Flow",
@@ -545,7 +543,6 @@ def health(
         "missing_dependencies": det.get("missing_dependencies", []),
         "model_available": det["model_available"],
         "model_name": det.get("model_name"),
-        "gemini_available": gem["gemini_available"],
         "privacy_mode": "local_default",
         "storage": GLOBAL_STORAGE_MANAGER.get_status(),
     }
@@ -611,7 +608,6 @@ async def _analyse(
     green_budget: int = DEFAULT_GREEN_BUDGET,
     yellow_seconds: int = DEFAULT_YELLOW_SECONDS,
     all_red_seconds: int = DEFAULT_ALL_RED_SECONDS,
-    use_cloud_ai: bool = False,
 ) -> dict:
     enforce_rate_limit(request, category="inference")
 
@@ -631,21 +627,8 @@ async def _analyse(
 
         path, filename = await _store_upload(file, expected_suffixes)
         result = None
-        gemini_error = None
 
-        # Finding 6: Local-only processing is default.
-        # Cloud AI only invoked if user explicitly opted in (use_cloud_ai=True) AND key configured.
-        if use_cloud_ai and get_gemini_status()["gemini_available"]:
-            LOGGER.info("User explicitly enabled cloud AI; requesting Gemini analysis.")
-            try:
-                result = await asyncio.to_thread(analyse_with_gemini, path, UPLOAD_DIR, video)
-            except (GeminiAnalysisError, ValueError) as error:
-                gemini_error = error
-                LOGGER.warning("Gemini analysis failed; falling back to local YOLO (%s).", error)
-        elif not use_cloud_ai and get_gemini_status()["gemini_available"]:
-            LOGGER.info("Gemini key is configured, but local-only mode selected by user. Using YOLOv8.")
-
-        # Local YOLO fallback or primary
+        # Local YOLO analysis (all processing stays on this device)
         if result is None:
             timeout_sec = INFERENCE_TIMEOUT_SECONDS_VIDEO if video else INFERENCE_TIMEOUT_SECONDS_IMAGE
             try:
@@ -667,11 +650,6 @@ async def _analyse(
                 if path:
                     path.unlink(missing_ok=True)
                 LOGGER.error("YOLO model unavailable: %s", error)
-                if gemini_error:
-                    raise HTTPException(
-                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                        detail="Cloud analysis failed and local YOLO model is unavailable.",
-                    ) from error
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Local YOLO model is unavailable. Check model files.",
@@ -720,7 +698,6 @@ async def analyse_image_endpoint(
     green_budget: Annotated[int, Form()] = DEFAULT_GREEN_BUDGET,
     yellow_seconds: Annotated[int, Form()] = DEFAULT_YELLOW_SECONDS,
     all_red_seconds: Annotated[int, Form()] = DEFAULT_ALL_RED_SECONDS,
-    use_cloud_ai: Annotated[bool, Form()] = False,
 ) -> dict:
     return await _analyse(
         request=request,
@@ -731,7 +708,6 @@ async def analyse_image_endpoint(
         green_budget=green_budget,
         yellow_seconds=yellow_seconds,
         all_red_seconds=all_red_seconds,
-        use_cloud_ai=use_cloud_ai,
     )
 
 
@@ -744,7 +720,6 @@ async def analyse_video_endpoint(
     green_budget: Annotated[int, Form()] = DEFAULT_GREEN_BUDGET,
     yellow_seconds: Annotated[int, Form()] = DEFAULT_YELLOW_SECONDS,
     all_red_seconds: Annotated[int, Form()] = DEFAULT_ALL_RED_SECONDS,
-    use_cloud_ai: Annotated[bool, Form()] = False,
 ) -> dict:
     return await _analyse(
         request=request,
@@ -755,7 +730,6 @@ async def analyse_video_endpoint(
         green_budget=green_budget,
         yellow_seconds=yellow_seconds,
         all_red_seconds=all_red_seconds,
-        use_cloud_ai=use_cloud_ai,
     )
 
 

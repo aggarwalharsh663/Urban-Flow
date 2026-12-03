@@ -11,7 +11,7 @@ Urban Flow implements a defense-in-depth security architecture covering scoped A
 | Electron Protocol Security | Strict filesystem containment on `app://` | Path normalization, traversal rejection, extension allowlists, portless custom scheme |
 | Desktop Hardening (R2) | ContextBridge IPC, action allowlists & DPAPI encryption | Windows DPAPI token encryption at rest, isolated preload, no raw token retrieval IPC |
 | Storage Quota & Upload Safety (R4, R6) | Enforced 500 MB storage cap & streaming uploads | Thread-safe `StorageManager` reservation, automated LRU eviction, chunked streaming uploads |
-| Privacy Controls (R5 Part A) | On-device face & license plate redaction | Local YOLO privacy blur across persons and vehicle registration plates before optional Gemini transmission (fail-closed) |
+| Privacy Controls | Local-only processing | All image and video analysis runs on this device with local YOLOv8 weights; no media is transmitted to any cloud service |
 | Model Integrity | SHA-256 model weight verification | Block unpinned PyTorch weights to prevent deserialization vulnerabilities |
 | Worker Lifecycle (R6) | Process isolation & timeout cancellation | Cooperative request cancellation on IPC timeout, bounded memory processing |
 | Launchers & Environments (R7) | Strict separation of production & development | Production execution never enables `--reload`; development launcher isolated |
@@ -25,7 +25,7 @@ Urban Flow implements a defense-in-depth security architecture covering scoped A
 - **Scoped Authorization Model (R1)**:
   - `read`: Read reports, retrieve directions, and access non-sensitive endpoints.
   - `reports:write`: Calculate plans, run simulations, update cycle timings and vehicle counts.
-  - `inference:write`: Submit images and videos for local or opt-in cloud vision analysis.
+  - `inference:write`: Submit images and videos for local vision analysis.
   - `admin`: Storage management, system diagnostics, and configuration.
   - Master token holds `ALL_SCOPES`. Derived tokens are cryptographically generated using HMAC-SHA256 (`generate_scoped_token`).
 - **No Query-String Secrets (R2)**: Ordinary API endpoints reject tokens in URL query strings. Authentication is strictly accepted via `X-API-Token` header or `Authorization: Bearer <token>`.
@@ -76,17 +76,10 @@ Urban Flow implements a defense-in-depth security architecture covering scoped A
 
 ---
 
-## 6. Privacy & Cloud Processing Consent (R5 Part A)
+## 6. Privacy & Local Processing
 
-- **Local-Only Default**: Urban Flow operates in 100% offline/local mode by default using local YOLOv8 weights.
-- **Explicit Cloud Consent**: Media frames are NEVER transmitted to Google Gemini unless:
-  1. `GEMINI_API_KEY` is configured in `.env`, AND
-  2. The user explicitly opts in by enabling the cloud vision toggle (`use_cloud_ai=True`).
-- **Verified On-Device Privacy Redaction (R5 Part A)**:
-  - Before any frame is resized or encoded for cloud transmission, `services.privacy.redact_frame_for_cloud` executes on-device.
-  - Pedestrians and persons (`cls == 0`) are redacted with heavy Gaussian blur across their entire bounding box to obscure faces and identifying characteristics.
-  - Vehicles (`cls in {2, 3, 5, 7}`) have their lower license plate bumper region and upper driver compartment blurred.
-  - **Fail-Closed Guarantee**: If on-device privacy redaction cannot be completed or the local model is unavailable, cloud transmission is blocked (`GeminiAnalysisError`). No unredacted frame ever leaves the device.
+- **Local-Only**: Urban Flow operates entirely on this computer using local YOLOv8 weights. Uploaded images and videos are never transmitted to any cloud service, and the backend makes no outbound analysis requests.
+- **Data at rest**: Uploads, annotated frames and reports stay under `backend/uploads/` and `backend/reports/` and are subject to the storage quota and retention rules above.
 
 ---
 
@@ -148,3 +141,13 @@ FastAPI and Electron inject:
   - Assembly attributes in `launcher.cs` strictly avoid trigger keywords (`setup`, `installer`, `patch`) in `AssemblyTitle`, `AssemblyProduct`, and `AssemblyDescription`.
 - **Least-Privilege Process Hierarchy**:
   - Child processes (backend server, Electron UI) are launched without elevated verbs (`runas`), preserving least privilege and avoiding unexpected administrative elevation blocks.
+
+---
+
+## Hardening update (3 Dec 2026)
+
+- **Non-ASCII token safety**: token and ticket checks now compare UTF-8 bytes (`safe_equals`), so a malformed token returns 401 instead of raising an error.
+- **No-store caching**: every `/api/` response carries `Cache-Control: no-store`, so reports are never cached by a browser or proxy.
+- **Strict CORS headers**: only `Content-Type`, `Authorization`, `X-API-Token` and `X-Request-ID` are allowed, instead of a wildcard.
+- **Quiet errors**: unexpected internal errors return a generic message to the client; details stay in the server log.
+- **Leaner production install**: test-only packages moved to `requirements-dev.txt`.

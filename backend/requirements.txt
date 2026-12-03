@@ -7,5 +7,3 @@ ultralytics==8.4.188
 pydantic==2.14.1
 python-dotenv==1.2.4
 pillow==13.0.0
-pytest==9.2.0
-httpx==0.28.1

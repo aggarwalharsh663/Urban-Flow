@@ -32,17 +32,20 @@ def create_real_png_bytes(width=64, height=64) -> bytes:
 
 
 def test_privacy_status_in_health():
-    """Health check explicitly states privacy_mode: local_default."""
+    """Health check explicitly states privacy_mode: local_default and no cloud AI."""
     response = client.get("/api/health")
     assert response.status_code == 200
     data = response.json()
     assert data.get("privacy_mode") == "local_default"
     assert data.get("storage") == "local"
+    assert "gemini_available" not in data
 
 
 def test_local_only_mode_never_calls_gemini_by_default(monkeypatch):
-    """Even if GEMINI_API_KEY is set in environment, default upload MUST NOT call Gemini."""
+    """Even if GEMINI_API_KEY is set in environment, analysis is strictly local YOLOv8."""
+    import main as main_module
     monkeypatch.setenv("GEMINI_API_KEY", "test_gemini_key_12345")
+    assert not hasattr(main_module, "analyse_with_gemini")
 
     fake_local_result = {
         "counts": {"North": 5, "South": 5, "East": 5, "West": 5},
@@ -52,10 +55,8 @@ def test_local_only_mode_never_calls_gemini_by_default(monkeypatch):
         "analysis_provider": "local-yolo",
     }
 
-    with patch("main.analyse_with_gemini") as mock_gemini, \
-         patch("main.analyse_image", return_value=fake_local_result) as mock_local:
+    with patch("main.analyse_image", return_value=fake_local_result) as mock_local:
         real_png = create_real_png_bytes()
-        # Default request without use_cloud_ai
         response = client.post(
             "/api/analyse-image",
             headers=AUTH_HEADERS,
@@ -63,62 +64,32 @@ def test_local_only_mode_never_calls_gemini_by_default(monkeypatch):
             data={"junction_name": "Local Only Junction"},
         )
         assert response.status_code == 200
-        # Crucial check: Gemini MUST NOT be called!
-        assert not mock_gemini.called
         assert mock_local.called
         data = response.json()
         assert data.get("analysis_provider") == "local-yolo"
 
 
-def test_cloud_processing_requires_explicit_consent(monkeypatch):
-    """When use_cloud_ai is True, Gemini is called."""
+def test_cloud_opt_in_ignored_in_local_only_build(monkeypatch):
+    """Even if a client sends use_cloud_ai=true, local YOLOv8 is always used."""
     monkeypatch.setenv("GEMINI_API_KEY", "test_gemini_key_12345")
-
-    fake_gemini_result = {
-        "counts": {"North": 4, "South": 2, "East": 3, "West": 1},
-        "total_count": 10,
-        "detections": [],
-        "annotated_filename": "fake-annotated.jpg",
-        "analysis_provider": "gemini",
-    }
-
-    with patch("main.analyse_with_gemini", return_value=fake_gemini_result) as mock_gemini:
-        real_png = create_real_png_bytes()
-        response = client.post(
-            "/api/analyse-image",
-            headers=AUTH_HEADERS,
-            files={"file": ("junction.png", real_png, "image/png")},
-            data={"junction_name": "Cloud Junction", "use_cloud_ai": "true"},
-        )
-        assert response.status_code == 200
-        assert mock_gemini.called
-        data = response.json()
-        assert data.get("analysis_provider") == "gemini"
-
-
-def test_gemini_failure_falls_back_to_local_yolo(monkeypatch):
-    """If Gemini request fails, system gracefully falls back to local YOLO."""
-    monkeypatch.setenv("GEMINI_API_KEY", "test_gemini_key_12345")
-
-    from services.gemini import GeminiAnalysisError
 
     fake_local_result = {
         "counts": {"North": 3, "South": 3, "East": 3, "West": 3},
         "total_count": 12,
         "detections": [],
-        "annotated_filename": "fallback-annotated.jpg",
+        "annotated_filename": "local-annotated.jpg",
         "analysis_provider": "local-yolo",
     }
 
-    with patch("main.analyse_with_gemini", side_effect=GeminiAnalysisError("Network timeout")), \
-         patch("main.analyse_image", return_value=fake_local_result):
+    with patch("main.analyse_image", return_value=fake_local_result) as mock_local:
         real_png = create_real_png_bytes()
         response = client.post(
             "/api/analyse-image",
             headers=AUTH_HEADERS,
             files={"file": ("junction.png", real_png, "image/png")},
-            data={"junction_name": "Fallback Junction", "use_cloud_ai": "true"},
+            data={"junction_name": "Cloud Ignored Junction", "use_cloud_ai": "true"},
         )
         assert response.status_code == 200
+        assert mock_local.called
         data = response.json()
         assert data.get("analysis_provider") == "local-yolo"

@@ -43,7 +43,8 @@ async function request(url, options = {}) {
     headers.set("X-API-Token", token);
   }
   const isAnalysis = url.includes("/analyse") || (typeof FormData !== "undefined" && options.body instanceof FormData);
-  const defaultTimeout = isAnalysis ? 300000 : 30000;
+  // Whole-clip video tracking (single and 4-direction) can take several minutes on CPU.
+  const defaultTimeout = url.includes("/analyse-multi-video") ? 600000 : isAnalysis ? 330000 : 30000;
   const timeoutMs = options.timeout || defaultTimeout;
   const signal = options.signal || (typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined);
   const response = await fetch(fullUrl, { ...options, headers, signal });
@@ -344,7 +345,6 @@ function UploadAnalysis({ onReport, junctionName, greenBudget = 120, onBudgetCha
   const [preview, setPreview] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [useCloudAi, setUseCloudAi] = useState(false);
   useEffect(() => () => { if (preview.startsWith("blob:")) URL.revokeObjectURL(preview); }, [preview]);
   const acceptFile = (selected) => {
     if (!selected) return;
@@ -372,7 +372,6 @@ function UploadAnalysis({ onReport, junctionName, greenBudget = 120, onBudgetCha
     form.append("green_budget", greenBudget);
     form.append("yellow_seconds", 3);
     form.append("all_red_seconds", 0);
-    form.append("use_cloud_ai", useCloudAi ? "true" : "false");
     try {
       const endpoint = file.type.startsWith("video/") || file.name.toLowerCase().endsWith(".mp4") || file.name.toLowerCase().endsWith(".avi") ? "/api/analyse-video" : "/api/analyse-image";
       const report = await request(endpoint, { method: "POST", body: form });
@@ -422,38 +421,16 @@ function UploadAnalysis({ onReport, junctionName, greenBudget = 120, onBudgetCha
         </div>
       )}
       
-      {health?.geminiAvailable ? (
-        <div className="privacy-option-card" style={{ margin: "14px 0", padding: "12px 14px", borderRadius: "8px", border: "1px solid var(--border-color, #2a3140)", background: "rgba(255,255,255,0.03)" }}>
-          <label style={{ display: "flex", alignItems: "center", gap: "10px", cursor: "pointer", fontSize: "13px", fontWeight: "500" }}>
-            <input
-              type="checkbox"
-              checked={useCloudAi}
-              onChange={(e) => setUseCloudAi(e.target.checked)}
-            />
-            <span>Enable cloud vision with Google Gemini (Optional)</span>
-          </label>
-          {useCloudAi ? (
-            <p style={{ margin: "6px 0 0 24px", color: "#f59e0b", fontSize: "12px" }}>
-              <strong>Privacy Notice:</strong> Uploaded media will be transmitted to Google Gemini servers.
-            </p>
-          ) : (
-            <p style={{ margin: "6px 0 0 24px", color: "#22c55e", fontSize: "12px" }}>
-              <strong>Default Local Mode:</strong> Analysis runs 100% locally with YOLOv8. No images or videos leave this computer.
-            </p>
-          )}
-        </div>
-      ) : (
-        <div style={{ margin: "12px 0", fontSize: "12px", color: "var(--ink-soft, #8b949e)", display: "flex", alignItems: "center", gap: "6px" }}>
-          <ShieldCheck size={14} />
-          <span>Local processing active: YOLOv8 vehicle detection (Google Gemini not configured)</span>
-        </div>
-      )}
+      <div style={{ margin: "12px 0", fontSize: "12px", color: "var(--ink-soft, #8b949e)", display: "flex", alignItems: "center", gap: "6px" }}>
+        <ShieldCheck size={14} />
+        <span>Local processing: YOLOv8 vehicle detection. No images or videos leave this computer.</span>
+      </div>
 
       <CycleTimingControl budget={greenBudget} onChange={onBudgetChange} title="Signal Cycle Green Budget" description="Pre-set green budget before running video/image analysis" />
       <div className="upload-actions">
         <span className="local-process">
           <ShieldCheck size={14} />
-          {useCloudAi ? "Cloud Gemini Mode" : "Local YOLOv8 Mode"}
+          Local YOLOv8 Mode
         </span>
         <button
           type="button"
@@ -462,7 +439,7 @@ function UploadAnalysis({ onReport, junctionName, greenBudget = 120, onBudgetCha
           disabled={busy}
           title={!file ? "Select an image or video to analyze" : "Run vehicle detection and signal analysis"}
         >
-          {busy ? <><LoaderCircle className="spin" size={16} />{useCloudAi ? "Analysing with Gemini…" : "Detecting vehicles locally…"}</> : <><Sparkles size={16} />Analyse traffic</>}
+          {busy ? <><LoaderCircle className="spin" size={16} />Detecting vehicles locally…</> : <><Sparkles size={16} />Analyse traffic</>}
         </button>
       </div>
     </div>
@@ -907,7 +884,7 @@ function AnalysisSection({ onReport, junctionName, greenBudget = 120, onBudgetCh
           <h2>Intersection Traffic Analysis Engine</h2>
           <p className="section-subtitle">Detect approaching vehicles with local YOLOv8 computer vision or model empirical traffic flows.</p>
         </div>
-        <span className="local-badge"><span className="status-dot" />{health?.geminiAvailable ? "LOCAL + OPTIONAL CLOUD" : "PROCESSING STAYS LOCAL"}</span>
+        <span className="local-badge"><span className="status-dot" />PROCESSING STAYS LOCAL</span>
       </div>
       <div className="analysis-card">
         <div className="mode-tabs" role="tablist" aria-label="Analysis mode">
@@ -995,7 +972,7 @@ function CycleTimingControl({ budget, onChange, title = "Signal Cycle Budget", d
 
 function calculateClientGreenTimes(counts, budget = 120) {
   const directions = ["North", "South", "East", "West"];
-  const b = Math.max(40, Math.min(600, Math.round(Number(budget) || 120)));
+  const b = Math.max(20, Math.min(600, Math.round(Number(budget) || 120)));
   const minFloor = Math.max(5, Math.floor(b * 0.10));
   const maxCap = Math.min(Math.floor(b * 0.65), b - 3 * minFloor);
 
@@ -1055,11 +1032,14 @@ function calculateClientGreenTimes(counts, budget = 120) {
 }
 
 function updateReportBudget(report, budget) {
-  const green_times = calculateClientGreenTimes(report.counts, budget);
-  const total_green = Object.values(green_times).reduce((a, b) => a + b, 0);
+  const cycleBudget = Math.max(40, Math.min(600, Math.round(Number(budget) || 120)));
   const yellow = report.yellow_seconds ?? report.cycle?.yellow_seconds_per_phase ?? 3;
   const allRed = report.all_red_seconds ?? report.cycle?.all_red_seconds_per_phase ?? 0;
-  const fullCycle = total_green + (yellow + allRed) * DIRECTIONS.length;
+  const clearanceTotal = (yellow + allRed) * DIRECTIONS.length;
+  const effectiveGreenBudget = Math.max(DIRECTIONS.length * 5, cycleBudget - clearanceTotal);
+  const green_times = calculateClientGreenTimes(report.counts, effectiveGreenBudget);
+  const total_green = Object.values(green_times).reduce((a, b) => a + b, 0);
+  const fullCycle = total_green + clearanceTotal;
   const red_times = {};
   const red_yellow_times = {};
   for (const d of DIRECTIONS) {
@@ -1092,14 +1072,14 @@ function updateReportBudget(report, budget) {
 
 
 function CycleAdjuster({ report, onUpdateReport }) {
-  const currentBudget = report?.cycle?.total_green_seconds ?? 120;
+  const currentBudget = report?.cycle?.estimated_full_cycle_seconds ?? 120;
   const [budget, setBudget] = useState(currentBudget);
   const [saving, setSaving] = useState(false);
   const timeoutRef = useRef(null);
 
   useEffect(() => {
-    setBudget(report?.cycle?.total_green_seconds ?? 120);
-  }, [report?.cycle?.total_green_seconds]);
+    setBudget(report?.cycle?.estimated_full_cycle_seconds ?? 120);
+  }, [report?.cycle?.estimated_full_cycle_seconds]);
 
   const applyBudget = (nextBudget) => {
     const val = Math.max(40, Math.min(600, Number(nextBudget) || 120));
@@ -1244,7 +1224,7 @@ function Results({ report, onUpdateReport }) {
                     Directional Approach Video Flow Metrics
                   </h4>
                   <span style={{ font: "600 11px var(--font-mono)", color: "var(--ink-soft)" }}>
-                    Formula: 0.5×Queue + 0.3×Volume + 0.2×FlowRate
+                    Demand = vehicles counted behind the stop line
                   </span>
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 }}>
@@ -1258,14 +1238,15 @@ function Results({ report, onUpdateReport }) {
                             {dir} Approach
                           </strong>
                           <span style={{ background: "var(--surface)", border: "1px solid var(--rule)", padding: "2px 6px", fontSize: "11px", fontWeight: "bold" }}>
-                            {report.counts[dir]} Demand
+                            {report.counts[dir]} vehicles
                           </span>
                         </div>
                         <div style={{ fontSize: "12px", display: "flex", flexDirection: "column", gap: 4, color: "var(--ink-soft)", font: "500 12px var(--font-mono)" }}>
-                          <div>Unique Vehicles: <b style={{ color: "var(--ink)" }}>{m.unique_vehicles}</b></div>
+                          <div>Behind Stop Line: <b style={{ color: "var(--ink)" }}>{m.unique_vehicles}</b></div>
                           <div>Peak Queue Depth: <b style={{ color: "var(--ink)" }}>{m.peak_queue}</b></div>
-                          <div>Flow Rate: <b style={{ color: "var(--ink)" }}>{m.flow_rate_per_min}/min</b></div>
+                          <div>Arrival Rate: <b style={{ color: "var(--ink)" }}>{m.flow_rate_per_min}/min</b></div>
                           <div>Clip Duration: <b style={{ color: "var(--ink)" }}>{m.duration_seconds}s</b></div>
+                          {m.counting_zone && <div>Count Zone: <b style={{ color: "var(--ink)" }}>{m.counting_zone === "configured" ? "calibrated" : m.counting_zone === "auto-zebra" ? "zebra auto-detected" : "default line"}</b></div>}
                           <div style={{ marginTop: 4, paddingTop: 4, borderTop: "1px dashed var(--rule)", color: "var(--go)" }}>
                             Green Allocated: <b>{report.green_times[dir]}s</b>
                           </div>
@@ -1320,7 +1301,7 @@ function Results({ report, onUpdateReport }) {
                           {dir} Approach
                         </span>
                         <span className="cctv-cam-badge">
-                          {report.counts[dir]} Demands · {g}s Green
+                          {report.counts[dir]} vehicles · {g}s Green
                         </span>
                       </div>
                       <div className="cctv-media-wrap">
@@ -1353,7 +1334,7 @@ function Results({ report, onUpdateReport }) {
                       </div>
                       {m && (
                         <div className="cctv-cam-footer">
-                          <span>Approach: <b>{m.unique_vehicles}</b></span>
+                          <span>Counted: <b>{m.unique_vehicles}</b></span>
                           <span>Queue: <b>{m.peak_queue}</b></span>
                           <span>Flow: <b>{m.flow_rate_per_min}/m</b></span>
                         </div>
@@ -1390,7 +1371,7 @@ function Results({ report, onUpdateReport }) {
 
             {report.source !== "simulated" && (
               <div className="detection-footer">
-                <span><CarFront size={14} />{report.total_vehicle_count} {report.source === "multi_video" ? "unique vehicles tracked" : "vehicles detected"}</span>
+                <span><CarFront size={14} />{report.total_vehicle_count} {report.source === "multi_video" ? "vehicles counted behind stop lines" : "vehicles detected"}</span>
                 {report.detections?.length > 0 && <span>Mean confidence {Math.round(report.detections.reduce((sum, item) => sum + item.confidence, 0) / report.detections.length * 100)}%</span>}
               </div>
             )}
@@ -1527,7 +1508,6 @@ export default function App() {
               computerVisionReady: status.computer_vision_ready,
               modelAvailable: status.model_available,
               missingDependencies: Array.isArray(status.missing_dependencies) ? status.missing_dependencies : [],
-              geminiAvailable: Boolean(status.gemini_available),
             });
           }
         })
@@ -1540,7 +1520,6 @@ export default function App() {
                 computerVisionReady: false,
                 modelAvailable: false,
                 missingDependencies: [],
-                geminiAvailable: false,
               });
             } else {
               setHealth({ apiAvailable: false, authRequired: false });

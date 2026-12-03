@@ -23,7 +23,7 @@ Covers:
 
 - R4: 500 MB storage cap, storage accounting, reservation tracking, eviction cleanup.
 
-- R5: On-device privacy redaction before cloud AI, fail-closed handling, Host header validation.
+- R5: Host header validation.
 
 - R6: IPC cancellation tracking and streaming upload integrity.
 
@@ -75,7 +75,6 @@ import security_config
 
 from main import app, REPORT_DIR
 
-from services.privacy import PrivacyRedactionError, redact_frame_for_cloud
 
 
 
@@ -692,22 +691,6 @@ class TestR4StorageCapAndAccounting:
 # ==============================================================================
 
 class TestR5PrivacyAndHostValidation:
-
-    def test_privacy_redaction_synthetic_frame(self):
-
-        """Verify on-device redaction handles frames and fails closed when input is invalid."""
-
-        with pytest.raises(PrivacyRedactionError):
-
-            redact_frame_for_cloud(None)
-
-
-
-        with pytest.raises(PrivacyRedactionError):
-
-            redact_frame_for_cloud(np.array([], dtype=np.uint8))
-
-
 
     def test_host_header_validation_blocks_unauthorized_hosts(self):
 

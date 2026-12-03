@@ -67,11 +67,6 @@ from services.detection import (
 from services.video_tracker import (
     analyse_multi_directional_videos,
 )
-from services.gemini import (
-    GeminiAnalysisError,
-    analyse_with_gemini,
-    get_gemini_status,
-)
 from services.planning import (
     DEFAULT_ALL_RED_SECONDS,
     DEFAULT_GREEN_BUDGET,
@@ -112,7 +107,6 @@ def _validate_counts(counts: dict) -> dict[str, int]:
 def handle_health(data: dict) -> dict:
     warmup_model(async_mode=True)
     det = get_detection_status()
-    gem = get_gemini_status()
     return {
         "app": "urban_flow",
         "author": "Urban Flow",
@@ -122,7 +116,6 @@ def handle_health(data: dict) -> dict:
         "missing_dependencies": det.get("missing_dependencies", []),
         "model_available": det["model_available"],
         "model_name": det.get("model_name"),
-        "gemini_available": gem["gemini_available"],
         "privacy_mode": "local_default",
         "storage": GLOBAL_STORAGE_MANAGER.get_status(),
     }
@@ -380,24 +373,8 @@ def handle_analyse(data: dict, video: bool = False, req_id: Optional[str] = None
         all_red_seconds = max(0, min(10, int(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS))))
         raw_name = data.get("junction_name") or dest_path.stem.replace("_", " ").title()
         junction_name = sanitize_junction_name(raw_name)
-        use_cloud_ai = bool(data.get("use_cloud_ai", False))
 
         result = None
-        gemini_error = None
-
-        # Finding 6: Local-only processing is default.
-        # Cloud AI is only used if use_cloud_ai is True.
-        if use_cloud_ai and get_gemini_status()["gemini_available"]:
-            if cancel_fn and cancel_fn():
-                raise OperationCancelledError(f"Request {req_id} was cancelled before Gemini analysis.")
-            LOGGER.info("User requested cloud processing; attempting Gemini.")
-            try:
-                result = analyse_with_gemini(dest_path, UPLOAD_DIR, video, cancellation_check=cancel_fn)
-            except OperationCancelledError:
-                raise
-            except (GeminiAnalysisError, ValueError) as error:
-                gemini_error = error
-                LOGGER.warning("Gemini analysis failed; falling back to local YOLO (%s)", error)
 
         if cancel_fn and cancel_fn():
             raise OperationCancelledError(f"Request {req_id} was cancelled.")
@@ -939,6 +916,11 @@ ACTION_REQUIRED_SCOPES = {
 }
 
 
+def _safe_equals(a: str, b: str) -> bool:
+    """Constant-time comparison that tolerates non-ASCII input (compare bytes)."""
+    return hmac.compare_digest(a.encode("utf-8", "surrogatepass"), b.encode("utf-8", "surrogatepass"))
+
+
 def get_expected_ipc_tokens() -> list[str]:
     """Retrieve expected session / API tokens from environment or security config."""
     tokens = []
@@ -978,7 +960,7 @@ def verify_ipc_auth(req: dict) -> tuple[bool, str]:
     is_valid_token = False
 
     for exp in expected_tokens:
-        if exp and hmac.compare_digest(token_str, exp):
+        if exp and _safe_equals(token_str, exp):
             is_valid_token = True
             break
 
@@ -1077,8 +1059,12 @@ def process_ipc_request(req: dict) -> dict:
                 return {"id": req_id, "ok": True, "result": {"cancelled": True}}
 
             LOGGER.exception("Error processing request: %s", e)
-            err_msg = str(e)
-            err_msg = os.path.basename(err_msg) if ("\\" in err_msg or "/" in err_msg) else err_msg
+            if isinstance(e, (ValueError, FileNotFoundError, PermissionError)) or type(e).__name__ in {"ModelUnavailableError"}:
+                err_msg = str(e)
+                err_msg = os.path.basename(err_msg) if ("\\" in err_msg or "/" in err_msg) else err_msg
+            else:
+                # Unexpected internal errors: details stay in the log, not the response
+                err_msg = "Internal error while processing the request."
             return {"id": req_id, "ok": False, "error": err_msg, "detail": err_msg}
     finally:
         if req_id and isinstance(req_id, str):

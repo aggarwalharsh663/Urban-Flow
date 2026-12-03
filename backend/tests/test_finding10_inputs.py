@@ -14,7 +14,6 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE_DIR))
 
 import security_config
-from services.gemini import _parse_detections
 from main import app
 
 client = TestClient(app)
@@ -73,37 +72,3 @@ def test_excessively_long_junction_name_rejected():
         },
     )
     assert response.status_code == 422
-
-
-def test_gemini_detections_capped_at_500():
-    """Gemini raw detections must be capped at 500 max to prevent DoS."""
-    raw_list = [
-        {
-            "class": "car",
-            "box_2d": [100, 100, 200, 200],
-            "confidence": 0.9,
-        }
-        for _ in range(700)
-    ]
-    mock_resp = {
-        "candidates": [
-            {
-                "content": {
-                    "parts": [{"text": f'{{"detections": {str(raw_list).replace(chr(39), chr(34))}}}'}]
-                }
-            }
-        ]
-    }
-    parsed = _parse_detections(mock_resp, 1000, 1000)
-    assert len(parsed) <= security_config.MAX_GEMINI_DETECTIONS
-    assert len(parsed) == 500
-
-
-def test_counts_input_runtime_type_hints():
-    """Verify runtime type annotation evaluation for CountsInput methods."""
-    import typing
-    from main import CountsInput
-
-    hints = typing.get_type_hints(CountsInput.validate_counts_dict)
-    assert hints.get("val") is typing.Any
-    assert hints.get("return") == dict[str, int]

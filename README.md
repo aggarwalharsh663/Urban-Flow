@@ -1,6 +1,6 @@
 # Adaptive Traffic Signal System
 
-A full-stack decision-support prototype that can use the Google Gemini API for image understanding and falls back automatically to OpenCV with a locally stored YOLOv8 model. The deterministic Python planner recommends a fair 120-second green-time allocation. Nothing in this project connects to or controls real traffic signals. Local-only YOLO processing is the default; cloud processing with Gemini is optional and requires explicit user consent per upload.
+A full-stack decision-support prototype that counts vehicles in junction images and videos with a locally stored YOLOv8 model. The deterministic Python planner recommends a fair 120-second green-time allocation. Nothing in this project connects to or controls real traffic signals. All analysis runs locally on this computer; no images or videos are sent to any cloud service.
 
 ## Security & Hardening
 
@@ -9,7 +9,7 @@ Urban Flow includes a centralized security architecture (`backend/security_confi
 - **CORS Restricted**: Wildcard CORS eliminated; strict allowlist for local origins and `app://urbanflow`.
 - **Path Traversal Defenses**: Strict directory containment and dotfile protection on the Electron `app://` protocol.
 - **Upload Hardening**: Strict extension allowlists, magic bytes verification, 100 MB limits, and XSS-immune asset serving.
-- **Privacy Controls**: Local-only YOLO processing is default; uploaded images are only sent to Gemini if explicitly opted-in.
+- **Privacy Controls**: All YOLO processing is local; uploaded images and videos never leave this computer.
 - **Resource Protections**: Sliding-window rate limiting, inference concurrency caps, and automated storage retention.
 - **Input Validation**: Strict integer checks, booleans rejected, and vehicle counts capped at 10,000.
 - **Supply Chain**: Pinned dependencies in `requirements.txt` and `requirements.lock`, using official PyPI.
@@ -27,7 +27,7 @@ Logo Designing:- Kavy Agarwal
 - Python **3.10 or newer**. The setup script uses the installed Python interpreter and creates an isolated virtual environment.
 - Node.js 20 or newer and npm.
 - A local YOLOv8 weights file for image/video analysis. The detector prefers `yolov8m.pt`, then `yolov8s.pt`, then `yolov8n.pt`. Simulated-data mode does not need model weights.
-- Optional: a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey). If configured, uploaded image content (or the representative video frame) is sent to Google first; local YOLO is tried automatically if Gemini is unavailable or fails.
+
 - For Windows, install the Python package dependencies in a virtual environment. A CUDA-capable GPU is optional; CPU inference works but may be slower.
 
 ## Project layout
@@ -37,7 +37,7 @@ backend/
   main.py
   services/
     detection.py
-    gemini.py
+
     planning.py
   uploads/       # uploaded originals and annotated frames, stored locally
   reports/       # generated JSON signal plans, stored locally
@@ -84,18 +84,10 @@ Save/keep the file as:
 backend/yolov8n.pt
 ```
 
-Save the downloaded file directly in `backend\` under its original model filename. The detector weights are stored locally and loaded by Ultralytics for inference on this computer. All supported weights are ignored by Git and are not included in the source. The installer uses the USTC PyPI mirror because the default PyPI host may be unreachable on some networks. If weights are absent, image/video analysis still works when Gemini is configured; otherwise, the API returns an explicit setup error. Simulated mode remains available.
+Save the downloaded file directly in `backend\` under its original model filename. The detector weights are stored locally and loaded by Ultralytics for inference on this computer. All supported weights are ignored by Git and are not included in the source. The installer uses the USTC PyPI mirror because the default PyPI host may be unreachable on some networks. If weights are absent, the API returns an explicit setup error. Simulated mode remains available.
 
-The dashboard reports backend, vision-package, model, and optional Gemini readiness. If dependencies are missing, run `.\backend\setup.ps1` and restart the backend.
+The dashboard reports backend, vision-package and model readiness. If dependencies are missing, run `.\backend\setup.ps1` and restart the backend.
 
-### 2a. Optional Gemini API setup
-
-1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey).
-2. In PowerShell from the project root, run `Copy-Item .\backend\.env.example .\backend\.env`, then set `GEMINI_API_KEY` in `backend\.env` to your key. Keep this key private; `.env` is ignored by Git and the key is only read by the backend.
-3. Optionally change `GEMINI_MODEL` in `backend\.env`; the default is `gemini-3.8-flash`.
-4. Run `.\backend\setup.ps1` to install the added Python environment-file dependency, then restart the backend.
-
-When the key is set, Gemini is tried first for uploaded images or one middle frame from a video. If its request, response, or configured access fails, the backend silently proceeds with local YOLO and the web page displays the successful local result rather than a Gemini error. If both providers fail, the backend returns an actionable analysis error. Simulations never use Gemini. The UI clearly indicates when uploaded media may be sent to Google. To use local processing only, remove/blank `GEMINI_API_KEY` and restart the backend.
 
 ### 3. Install frontend dependencies
 
@@ -106,7 +98,7 @@ cd frontend
 npm install
 ```
 
-The UI uses Tailwind CSS through the local Vite build. The Gemini key is never sent to the frontend.
+The UI uses Tailwind CSS through the local Vite build.
 
 ## Run locally
 
@@ -133,22 +125,23 @@ Use the header control to switch between dark and light views. The preference is
 
 ## Demo workflow
 
-1. **Image:** choose a JPG/JPEG/JPE/PNG junction image, inspect its preview, and select **Analyse traffic**. When configured, Gemini is tried first; otherwise or if it fails, local YOLO combines a full-frame pass with overlapping high-resolution tiles. Both modes draw boxes for cars, motorcycles, buses, and trucks. Review the results and correct the four direction totals when a model misses or double-counts vehicles; applying the correction recalculates and saves the signal plan.
-2. **Video:** choose an MP4 and run the same analysis. To avoid counting a moving vehicle repeatedly without tracking, this prototype analyses one representative middle frame and annotates that frame. With Gemini enabled, that frame (not the entire video) is sent to Google. The original video is stored locally.
-3. **Simulated counts:** switch to **Simulated data**, choose Balanced traffic, Heavy North traffic, Rush hour, or Low night traffic, or enter counts for each direction, then run the simulation. Simulations work without model weights.
-4. Review the signal plan, set or edit the junction name, inspect the counts, annotated frame, chart, explanation, and cycle summary, and download a Markdown report.
+1. **Image:** choose a JPG/JPEG/JPE/PNG junction image, inspect its preview, and select **Analyse traffic**. Local YOLO runs full-frame prediction to draw boxes for cars, motorcycles, buses, and trucks. Review the results and correct the four direction totals when a model misses or double-counts vehicles; applying the correction recalculates and saves the signal plan.
+2. **Video:** choose an MP4 or AVI and run the same analysis. Frames are sampled across the whole clip (about 3 per second, up to 48), each frame is detected with the same rules as a photo, and vehicles are tracked between frames so each one is counted once, under the approach it first appeared on. The busiest sampled frame is annotated. For one clip per approach, use the four-direction upload instead. The original video is stored locally.
+3. **Four approach videos (one camera per approach):** each camera should look along its approach towards the junction. Only vehicles whose wheels are **behind the zebra crossing on that approach** are counted; vehicles already past the crossing, on the cross street, beyond the junction or on the opposite carriageway are ignored. The counting zone comes from `backend\camera_geometry.json`. The shipped `camera_geometry.json` contains only uncalibrated defaults (no per-camera `approach_zone` polygons), so counting uses automatic zebra-crossing detection or the `stop_line_y` (default 45% of the height) fallback when no crossing is visible. The annotated preview shades the zone so you can check it.
+4. **Simulated counts:** switch to **Simulated data**, choose Balanced traffic, Heavy North traffic, Rush hour, or Low night traffic, or enter counts for each direction, then run the simulation. Simulations work without model weights.
+5. Review the signal plan, set or edit the junction name, inspect the counts, annotated frame, chart, explanation, and cycle summary, and download a Markdown report.
 
-Uploads and annotated frames are written under `backend/uploads/`; each generated plan is saved as a JSON file under `backend/reports/`. These local files are not automatically cleaned up. If Gemini is enabled, image bytes or the extracted video frame also leave the computer for processing by Google.
+Uploads and annotated frames are written under `backend/uploads/`; each generated plan is saved as a JSON file under `backend/reports/`. Automatic storage retention (`cleanup_storage`) evicts expired or over-quota local files as described in [SECURITY.md](SECURITY.md); export any results you need to keep.
 
 ## Direction zones and signal logic
 
-Direction is estimated from each detected box centre's nearest image edge (top=North, bottom=South, right=East, left=West). Gemini-proposed boxes use the same deterministic direction assignment. YOLOv8 combines a 1280-pixel full-frame pass with overlapping 960-pixel tiles and merges overlapping boxes. Overhead views, small vehicles, occlusion, and unusual camera placement can still result in missed or duplicate detections, so users can review and correct direction totals before using the plan. Zone assignment is isolated in `backend/services/detection.py` so configurable rectangles/polygons can be added later.
+Direction is estimated from each detected box centre's nearest image edge (top=North, bottom=South, right=East, left=West). YOLOv8 runs a 1280-pixel full-frame prediction and merges overlapping boxes. Overhead views, small vehicles, occlusion, and unusual camera placement can still result in missed or duplicate detections, so users can review and correct direction totals before using the plan. Zone assignment is isolated in `backend/services/detection.py` so configurable rectangles/polygons can be added later.
 
-`calculate_green_times` in `backend/services/planning.py` is deterministic and separate from the model. It allocates the configured cycle time (default 120 seconds), with an adaptive floor and cap for each approach; the remaining time is distributed proportionally to vehicle counts. When counts are equal, green time is divided evenly (e.g. 30 seconds per direction on a 120-second cycle). Each approach also reports its yellow transition (3s) and red light timing (87s red, 90s total red+yellow wait time), keeping the total cycle at exactly 120 seconds.
+`calculate_green_times` in `backend/services/planning.py` is deterministic and separate from the model. It allocates the configured full-cycle budget (default 120 seconds, including 3s yellow per phase = 12s clearance + 108s green) with an adaptive floor and cap for each approach; the remaining green time is distributed proportionally to vehicle counts. When counts are equal, green time is divided evenly (27s green, 3s yellow, 90s red, 93s red+yellow wait per direction on a 120-second cycle).
 
 ## API
 
-- `GET /api/health` — local API, YOLO model, and Gemini configuration availability (never reveals the key).
+- `GET /api/health` — local API and YOLO model availability.
 - `POST /api/analyse-image` — multipart field `file`, JPG/JPEG/PNG.
 - `POST /api/analyse-video` — multipart field `file`, MP4.
 - `POST /api/calculate-signal-plan` — JSON `{ "junction_name": "Example", "counts": { "North": 1, "South": 2, "East": 3, "West": 4 } }`.
@@ -160,8 +153,7 @@ Direction is estimated from each detected box centre's nearest image edge (top=N
 ## Safety, limitations, and future work
 
 - This is a decision-support prototype. It does **not** directly control real traffic lights.
-- Gemini and YOLO detections and approach assignments can be inaccurate in poor weather, darkness, occlusion, crowded scenes, or unusual camera placement. Review counts before using a plan.
-- Gemini-enabled image analysis sends the selected image to Google; video analysis sends one extracted middle frame. Configure a key only if this data sharing is acceptable.
+- YOLO detections and approach assignments can be inaccurate in poor weather, darkness, occlusion, crowded scenes, or unusual camera placement. Review counts before using a plan.
 - Video mode analyses a single middle-frame snapshot; it does not track vehicles or estimate flow over time. The nearest image edge is only a simple proxy for its approach direction.
 - The deterministic green-time calculation is an illustrative rule, not a validated traffic-engineering model. Yellow/all-red values and cycle assumptions are demonstration values only.
 - Real deployment requires traffic-engineering and authority approval, pedestrian phases, emergency-vehicle priority, accessibility provisions, hardware fail-safes, secure operational design, extensive testing, and applicable regulatory review.

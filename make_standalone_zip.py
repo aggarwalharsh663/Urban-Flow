@@ -70,9 +70,6 @@ override_names = {
     "Urban Flow.bat",
     "Urban Flow.exe",
     "launch_app.py",
-    "Launch Urban Flow (Web Mode).bat",
-    "Urban Flow (Web Mode).vbs",
-    "run_web.py",
     "frontend/electron/main.cjs",
     "setup_form.cs"
 }
@@ -101,10 +98,7 @@ with zipfile.ZipFile(PAYLOAD_ZIP, "r") as in_zf, zipfile.ZipFile(TMP_ZIP, "w", z
         "Urban Flow.vbs",
         "Urban Flow.bat",
         "Urban Flow.exe",
-        "launch_app.py",
-        "Launch Urban Flow (Web Mode).bat",
-        "Urban Flow (Web Mode).vbs",
-        "run_web.py"
+        "launch_app.py"
     ]
     for fname in root_files:
         fpath = WORK_DIR / fname if (WORK_DIR / fname).is_file() else (APP_DIR / fname)

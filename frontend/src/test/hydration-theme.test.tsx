@@ -51,7 +51,6 @@ describe("Issue #6: React Hydration & Theme State Safety", () => {
           computer_vision_ready: true,
           model_available: true,
           missing_dependencies: [],
-          gemini_available: false,
         }),
       })
     );

@@ -1,0 +1,4 @@
+{
+  "_comment": "Counting zone per approach camera. Automatic zebra-crossing detection is enabled by default for real-world and general traffic videos; fallback stop_line_y = 0.45.",
+  "default": {"auto_detect_stop_line": true, "stop_line_y": 0.45}
+}

@@ -875,22 +875,6 @@ namespace UrbanFlowSetup
                     string startMenuShortcut = Path.Combine(startMenuPath, "Urban Flow.lnk");
                     file.Save(startMenuShortcut, false);
                 }
-
-                string webVbsPath = Path.Combine(targetDir, "Urban Flow (Web Mode).vbs");
-                if (File.Exists(webVbsPath) && File.Exists(wscriptExe))
-                {
-                    IShellLinkW webLink = (IShellLinkW)new ShellLink();
-                    webLink.SetDescription("Urban Flow - Smart App Control Compliant Mode");
-                    webLink.SetPath(wscriptExe);
-                    webLink.SetArguments("\"" + webVbsPath + "\"");
-                    webLink.SetWorkingDirectory(targetDir);
-                    if (File.Exists(iconPath))
-                    {
-                        webLink.SetIconLocation(iconPath, 0);
-                    }
-                    IPersistFile webFile = (IPersistFile)webLink;
-                    webFile.Save(Path.Combine(desktopPath, "Urban Flow (Web Mode).lnk"), false);
-                }
             }
             catch
             {

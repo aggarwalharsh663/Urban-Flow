@@ -33,7 +33,6 @@ from ipc_worker import (
 import security_config
 from security_config import OperationCancelledError, get_writable_data_dir
 from services.detection import analyse_image, analyse_video, _detect, get_inference_lock
-from services.gemini import analyse_with_gemini, GeminiAnalysisError
 
 
 @pytest.fixture(autouse=True)
@@ -177,14 +176,6 @@ def test_detection_cancellation_before_writing_file(tmp_path: Path):
             _detect(frame, tmp_path, out_filename, cancellation_check=lambda: True)
 
     assert not (tmp_path / out_filename).exists()
-
-
-# 7. Cloud AI (Gemini) Cancellation Before Network Request
-def test_gemini_cancellation_before_network(sample_image: Path, tmp_path: Path):
-    with patch("urllib.request.urlopen") as mock_urlopen:
-        with pytest.raises(OperationCancelledError):
-            analyse_with_gemini(sample_image, tmp_path, video=False, cancellation_check=lambda: True)
-        mock_urlopen.assert_not_called()
 
 
 # 8. IPC Worker Single Image Cancellation Lifecycle
