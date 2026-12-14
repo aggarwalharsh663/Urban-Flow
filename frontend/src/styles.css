@@ -546,3 +546,415 @@ h1,h2,h3,p{margin-top:0}
 .cctv-cam-footer b {
   color: var(--ink);
 }
+
+/* Interactive Corridor Map */
+.corridor-section {
+  max-width: 1260px;
+  margin: 0 auto 48px;
+  padding: 0 24px;
+}
+.corridor-subtitle {
+  margin: 6px 0 0;
+  color: var(--ink-soft);
+  font-size: 14px;
+  max-width: 680px;
+}
+.corridor-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.corridor-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  background: var(--card);
+  color: var(--ink);
+  font: 600 12px var(--font-mono);
+  cursor: pointer;
+}
+.corridor-pill-btn.active {
+  border-color: #22c55e;
+  color: #22c55e;
+}
+.corridor-alert {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  margin: 12px 0;
+  border-radius: 6px;
+  border: 1px solid #ef4444;
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+  font-size: 13px;
+}
+.corridor-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr);
+  gap: 18px;
+  margin-top: 16px;
+}
+@media (max-width: 960px) {
+  .corridor-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.corridor-map-card,
+.corridor-panel {
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--card);
+  padding: 14px;
+}
+.corridor-map-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.corridor-name-edit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 220px;
+}
+.corridor-name-edit input {
+  width: 100%;
+  background: transparent;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  padding: 5px 8px;
+  color: var(--ink);
+  font: 600 13px var(--font-mono);
+}
+.corridor-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font: 500 11px var(--font-mono);
+  color: var(--ink-soft);
+}
+.corridor-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.corridor-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+}
+.corridor-legend i.amb-dash {
+  width: 16px;
+  height: 0;
+  border-radius: 0;
+  border-top: 3px dashed #ef4444;
+}
+.corridor-leaflet-canvas {
+  width: 100%;
+  height: 410px;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  overflow: hidden;
+  background: #0b1322;
+}
+.corridor-junction-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+.corridor-jct-pill {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.corridor-jct-pill.selected {
+  border-color: #facc15;
+  background: rgba(250, 204, 21, 0.08);
+}
+.corridor-jct-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  margin-top: 4px;
+  flex-shrink: 0;
+}
+.corridor-jct-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.corridor-jct-meta strong {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.corridor-jct-meta small {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-soft);
+  font: 500 10px var(--font-mono);
+}
+.corridor-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.corridor-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.corridor-panel-head h3,
+.corridor-panel-head h4 {
+  margin: 2px 0 0;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.corridor-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.corridor-form-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+.corridor-form-grid label.full {
+  grid-column: 1 / -1;
+}
+.corridor-form-grid input,
+.corridor-form-grid select,
+.corridor-road-inputs input {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--rule);
+  background: transparent;
+  color: var(--ink);
+  font: 500 12px var(--font-mono);
+}
+.corridor-approaches,
+.corridor-connected-roads {
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+.corridor-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.corridor-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--rule);
+  background: transparent;
+  color: var(--ink-soft);
+  font: 600 11px var(--font-mono);
+  cursor: pointer;
+}
+.corridor-chip.active {
+  border-color: #38bdf8;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.1);
+}
+.corridor-road-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.corridor-road-item {
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 8px;
+}
+.corridor-road-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink);
+  margin-bottom: 6px;
+}
+.corridor-road-title small {
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+}
+.corridor-road-inputs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.corridor-road-inputs label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+}
+.corridor-add-btn {
+  margin-top: 10px;
+  width: 100%;
+  justify-content: center;
+}
+.corridor-icon-btn {
+  padding: 6px;
+  border-radius: 5px;
+  border: 1px solid var(--rule);
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.corridor-icon-btn.danger:hover:not(:disabled) {
+  border-color: #ef4444;
+  color: #ef4444;
+}
+.corridor-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.corridor-amb-stats {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+  font: 500 11px var(--font-mono);
+  color: var(--ink-soft);
+}
+.corridor-amb-stats span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Unified Multi-Junction Corridor Dashboard */
+.unified-controls-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 12px;
+  align-items: end;
+  margin-bottom: 16px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+  background: var(--surface-2, rgba(15, 23, 42, 0.55));
+}
+
+.unified-control-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.unified-control-field select {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.25));
+  background: var(--surface-1, #0f172a);
+  color: inherit;
+}
+
+.unified-control-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.unified-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  margin-top: 18px;
+}
+
+.unified-approach-table,
+.unified-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.unified-approach-row,
+.unified-list-item {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2, rgba(15, 23, 42, 0.4));
+  font-size: 12px;
+}
+
+.cong-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+.cong-low { background: rgba(34, 197, 94, 0.18); color: #22c55e; }
+.cong-medium { background: rgba(245, 158, 11, 0.18); color: #f59e0b; }
+.cong-high { background: rgba(239, 68, 68, 0.18); color: #ef4444; }
+
+.unified-metrics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 10px 0;
+  font-size: 13px;
+}
+
+.unified-3d-iframe {
+  width: 100%;
+  height: 360px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.25));
+  border-radius: 12px;
+  background: #020617;
+}
+
+.unified-3d-offline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px;
+  border-radius: 12px;
+  border: 1px dashed var(--border, rgba(148, 163, 184, 0.35));
+  font-size: 13px;
+}

@@ -1,0 +1,17 @@
+experiment,mode,trials,avg_delay_mean,avg_delay_std,avg_queue_mean,avg_queue_std,max_queue_mean,max_queue_std,total_stops_mean,total_stops_std,avg_travel_time_mean,avg_travel_time_std,ambulance_travel_time_mean,ambulance_travel_time_std,cross_traffic_delay_mean,cross_traffic_delay_std,emergency_clearance_time_mean,emergency_clearance_time_std
+low_traffic_3j,fixed,2,0.3,0.057,8.4,0.283,12.5,0.707,40.5,0.707,13.2,0.283,15.0,0.0,0.101,0.057,4.335,0.243
+low_traffic_3j,independent_adaptive,2,0.29,0.057,8.45,0.212,13.0,0.0,43.5,0.707,13.75,0.354,15.0,0.0,0.101,0.057,4.031,0.026
+low_traffic_3j,coordinated,2,0.3,0.057,8.5,0.141,13.5,0.707,46.5,0.707,13.25,0.919,15.0,0.0,0.101,0.057,4.39,0.128
+low_traffic_3j,coordinated_emergency,2,0.29,0.057,8.5,0.141,13.5,0.707,41.5,0.707,13.75,0.354,15.0,0.0,0.101,0.057,3.716,0.004
+medium_traffic_3j,fixed,2,0.2,0.042,8.55,0.354,14.0,1.414,45.0,0.0,13.2,0.283,15.0,0.0,0.068,0.041,4.335,0.243
+medium_traffic_3j,independent_adaptive,2,0.195,0.049,8.7,0.141,14.5,0.707,51.5,2.121,13.75,0.354,15.0,0.0,0.069,0.043,4.031,0.026
+medium_traffic_3j,coordinated,2,0.2,0.042,8.85,0.071,15.0,1.414,55.0,1.414,13.25,0.919,15.0,0.0,0.068,0.041,4.39,0.128
+medium_traffic_3j,coordinated_emergency,2,0.195,0.049,8.8,0.0,15.5,0.707,50.0,1.414,13.75,0.354,15.0,0.0,0.069,0.043,3.716,0.004
+heavy_traffic_4j,fixed,2,0.2,0.042,8.8,0.283,15.0,0.0,51.0,0.0,13.2,0.283,15.0,0.0,0.062,0.038,4.335,0.243
+heavy_traffic_4j,independent_adaptive,2,0.195,0.049,8.85,0.212,15.0,0.0,54.0,1.414,13.75,0.354,15.0,0.0,0.06,0.037,4.031,0.026
+heavy_traffic_4j,coordinated,2,0.2,0.042,8.75,0.071,15.5,0.707,57.0,0.0,13.25,0.919,15.0,0.0,0.06,0.037,4.39,0.128
+heavy_traffic_4j,coordinated_emergency,2,0.195,0.049,8.85,0.212,15.5,0.707,56.0,5.657,13.75,0.354,15.0,0.0,0.06,0.037,3.716,0.004
+ambulance_corridor,fixed,2,0.165,0.049,9.3,0.0,16.5,0.707,47.5,0.707,13.25,1.202,15.0,0.0,0.076,0.044,3.975,0.731
+ambulance_corridor,independent_adaptive,2,0.165,0.049,9.4,0.141,16.5,0.707,54.0,2.828,14.15,0.778,15.0,0.0,0.076,0.044,4.948,0.321
+ambulance_corridor,coordinated,2,0.165,0.049,9.35,0.071,15.5,0.707,59.0,1.414,13.0,0.424,15.0,0.0,0.075,0.045,4.929,0.313
+ambulance_corridor,coordinated_emergency,2,0.165,0.049,9.35,0.071,16.0,0.0,59.5,3.536,13.0,0.424,15.0,0.0,0.075,0.045,3.45,0.242

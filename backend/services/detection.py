@@ -38,10 +38,12 @@ except ImportError:
 
 logger = logging.getLogger("urban_flow.detection")
 
+# Fine-tuned VIT Campus Sim model first (fast yolov8s architecture + VIT 3D vehicle accuracy).
 MODEL_FILES = (
+    "urbanflow_vit_sim.pt",
     "yolov8s.pt",
-    "yolov8m.pt",
     "yolov8n.pt",
+    "yolov8m.pt",
 )
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck"}
 # COCO class IDs: 0: person, 2: car, 3: motorcycle, 5: bus, 7: truck, 67: cell phone

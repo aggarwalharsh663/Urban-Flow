@@ -1,0 +1,1379 @@
+{
+  "base_seed": 2026,
+  "trials_per_mode": 2,
+  "modes": [
+    "fixed",
+    "independent_adaptive",
+    "coordinated",
+    "coordinated_emergency"
+  ],
+  "summary": {
+    "low_traffic_3j": {
+      "fixed": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.3,
+          "std": 0.057
+        },
+        "avg_queue": {
+          "mean": 8.4,
+          "std": 0.283
+        },
+        "max_queue": {
+          "mean": 12.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 40.5,
+          "std": 0.707
+        },
+        "avg_travel_time": {
+          "mean": 13.2,
+          "std": 0.283
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.101,
+          "std": 0.057
+        },
+        "emergency_clearance_time": {
+          "mean": 4.335,
+          "std": 0.243
+        }
+      },
+      "independent_adaptive": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.29,
+          "std": 0.057
+        },
+        "avg_queue": {
+          "mean": 8.45,
+          "std": 0.212
+        },
+        "max_queue": {
+          "mean": 13.0,
+          "std": 0.0
+        },
+        "total_stops": {
+          "mean": 43.5,
+          "std": 0.707
+        },
+        "avg_travel_time": {
+          "mean": 13.75,
+          "std": 0.354
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.101,
+          "std": 0.057
+        },
+        "emergency_clearance_time": {
+          "mean": 4.031,
+          "std": 0.026
+        }
+      },
+      "coordinated": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.3,
+          "std": 0.057
+        },
+        "avg_queue": {
+          "mean": 8.5,
+          "std": 0.141
+        },
+        "max_queue": {
+          "mean": 13.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 46.5,
+          "std": 0.707
+        },
+        "avg_travel_time": {
+          "mean": 13.25,
+          "std": 0.919
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.101,
+          "std": 0.057
+        },
+        "emergency_clearance_time": {
+          "mean": 4.39,
+          "std": 0.128
+        }
+      },
+      "coordinated_emergency": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.29,
+          "std": 0.057
+        },
+        "avg_queue": {
+          "mean": 8.5,
+          "std": 0.141
+        },
+        "max_queue": {
+          "mean": 13.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 41.5,
+          "std": 0.707
+        },
+        "avg_travel_time": {
+          "mean": 13.75,
+          "std": 0.354
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.101,
+          "std": 0.057
+        },
+        "emergency_clearance_time": {
+          "mean": 3.716,
+          "std": 0.004
+        }
+      }
+    },
+    "medium_traffic_3j": {
+      "fixed": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.2,
+          "std": 0.042
+        },
+        "avg_queue": {
+          "mean": 8.55,
+          "std": 0.354
+        },
+        "max_queue": {
+          "mean": 14.0,
+          "std": 1.414
+        },
+        "total_stops": {
+          "mean": 45.0,
+          "std": 0.0
+        },
+        "avg_travel_time": {
+          "mean": 13.2,
+          "std": 0.283
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.068,
+          "std": 0.041
+        },
+        "emergency_clearance_time": {
+          "mean": 4.335,
+          "std": 0.243
+        }
+      },
+      "independent_adaptive": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.195,
+          "std": 0.049
+        },
+        "avg_queue": {
+          "mean": 8.7,
+          "std": 0.141
+        },
+        "max_queue": {
+          "mean": 14.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 51.5,
+          "std": 2.121
+        },
+        "avg_travel_time": {
+          "mean": 13.75,
+          "std": 0.354
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.069,
+          "std": 0.043
+        },
+        "emergency_clearance_time": {
+          "mean": 4.031,
+          "std": 0.026
+        }
+      },
+      "coordinated": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.2,
+          "std": 0.042
+        },
+        "avg_queue": {
+          "mean": 8.85,
+          "std": 0.071
+        },
+        "max_queue": {
+          "mean": 15.0,
+          "std": 1.414
+        },
+        "total_stops": {
+          "mean": 55.0,
+          "std": 1.414
+        },
+        "avg_travel_time": {
+          "mean": 13.25,
+          "std": 0.919
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.068,
+          "std": 0.041
+        },
+        "emergency_clearance_time": {
+          "mean": 4.39,
+          "std": 0.128
+        }
+      },
+      "coordinated_emergency": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.195,
+          "std": 0.049
+        },
+        "avg_queue": {
+          "mean": 8.8,
+          "std": 0.0
+        },
+        "max_queue": {
+          "mean": 15.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 50.0,
+          "std": 1.414
+        },
+        "avg_travel_time": {
+          "mean": 13.75,
+          "std": 0.354
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.069,
+          "std": 0.043
+        },
+        "emergency_clearance_time": {
+          "mean": 3.716,
+          "std": 0.004
+        }
+      }
+    },
+    "heavy_traffic_4j": {
+      "fixed": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.2,
+          "std": 0.042
+        },
+        "avg_queue": {
+          "mean": 8.8,
+          "std": 0.283
+        },
+        "max_queue": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "total_stops": {
+          "mean": 51.0,
+          "std": 0.0
+        },
+        "avg_travel_time": {
+          "mean": 13.2,
+          "std": 0.283
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.062,
+          "std": 0.038
+        },
+        "emergency_clearance_time": {
+          "mean": 4.335,
+          "std": 0.243
+        }
+      },
+      "independent_adaptive": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.195,
+          "std": 0.049
+        },
+        "avg_queue": {
+          "mean": 8.85,
+          "std": 0.212
+        },
+        "max_queue": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "total_stops": {
+          "mean": 54.0,
+          "std": 1.414
+        },
+        "avg_travel_time": {
+          "mean": 13.75,
+          "std": 0.354
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.06,
+          "std": 0.037
+        },
+        "emergency_clearance_time": {
+          "mean": 4.031,
+          "std": 0.026
+        }
+      },
+      "coordinated": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.2,
+          "std": 0.042
+        },
+        "avg_queue": {
+          "mean": 8.75,
+          "std": 0.071
+        },
+        "max_queue": {
+          "mean": 15.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 57.0,
+          "std": 0.0
+        },
+        "avg_travel_time": {
+          "mean": 13.25,
+          "std": 0.919
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.06,
+          "std": 0.037
+        },
+        "emergency_clearance_time": {
+          "mean": 4.39,
+          "std": 0.128
+        }
+      },
+      "coordinated_emergency": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.195,
+          "std": 0.049
+        },
+        "avg_queue": {
+          "mean": 8.85,
+          "std": 0.212
+        },
+        "max_queue": {
+          "mean": 15.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 56.0,
+          "std": 5.657
+        },
+        "avg_travel_time": {
+          "mean": 13.75,
+          "std": 0.354
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.06,
+          "std": 0.037
+        },
+        "emergency_clearance_time": {
+          "mean": 3.716,
+          "std": 0.004
+        }
+      }
+    },
+    "ambulance_corridor": {
+      "fixed": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.165,
+          "std": 0.049
+        },
+        "avg_queue": {
+          "mean": 9.3,
+          "std": 0.0
+        },
+        "max_queue": {
+          "mean": 16.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 47.5,
+          "std": 0.707
+        },
+        "avg_travel_time": {
+          "mean": 13.25,
+          "std": 1.202
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.076,
+          "std": 0.044
+        },
+        "emergency_clearance_time": {
+          "mean": 3.975,
+          "std": 0.731
+        }
+      },
+      "independent_adaptive": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.165,
+          "std": 0.049
+        },
+        "avg_queue": {
+          "mean": 9.4,
+          "std": 0.141
+        },
+        "max_queue": {
+          "mean": 16.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 54.0,
+          "std": 2.828
+        },
+        "avg_travel_time": {
+          "mean": 14.15,
+          "std": 0.778
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.076,
+          "std": 0.044
+        },
+        "emergency_clearance_time": {
+          "mean": 4.948,
+          "std": 0.321
+        }
+      },
+      "coordinated": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.165,
+          "std": 0.049
+        },
+        "avg_queue": {
+          "mean": 9.35,
+          "std": 0.071
+        },
+        "max_queue": {
+          "mean": 15.5,
+          "std": 0.707
+        },
+        "total_stops": {
+          "mean": 59.0,
+          "std": 1.414
+        },
+        "avg_travel_time": {
+          "mean": 13.0,
+          "std": 0.424
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.075,
+          "std": 0.045
+        },
+        "emergency_clearance_time": {
+          "mean": 4.929,
+          "std": 0.313
+        }
+      },
+      "coordinated_emergency": {
+        "trials": 2,
+        "all_verified": true,
+        "avg_delay": {
+          "mean": 0.165,
+          "std": 0.049
+        },
+        "avg_queue": {
+          "mean": 9.35,
+          "std": 0.071
+        },
+        "max_queue": {
+          "mean": 16.0,
+          "std": 0.0
+        },
+        "total_stops": {
+          "mean": 59.5,
+          "std": 3.536
+        },
+        "avg_travel_time": {
+          "mean": 13.0,
+          "std": 0.424
+        },
+        "ambulance_travel_time": {
+          "mean": 15.0,
+          "std": 0.0
+        },
+        "cross_traffic_delay": {
+          "mean": 0.075,
+          "std": 0.045
+        },
+        "emergency_clearance_time": {
+          "mean": 3.45,
+          "std": 0.242
+        }
+      }
+    }
+  },
+  "coordination_regressions": [
+    "low_traffic_3j: Coordinated mode had higher avg_delay (0.30s) than Independent Adaptive (0.29s).",
+    "medium_traffic_3j: Coordinated mode had higher avg_delay (0.20s) than Independent Adaptive (0.20s).",
+    "heavy_traffic_4j: Coordinated mode had higher avg_delay (0.20s) than Independent Adaptive (0.20s)."
+  ],
+  "raw_trials": [
+    {
+      "experiment": "low_traffic_3j",
+      "scenario_id": "corridor_low",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "fixed",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.26,
+      "avg_queue": 8.6,
+      "max_queue": 13,
+      "total_stops": 41,
+      "avg_travel_time": 13.4,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.061,
+      "emergency_clearance_time": 4.506,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "EAST GREEN",
+        "SOUTH GREEN",
+        "WEST GREEN"
+      ]
+    },
+    {
+      "experiment": "low_traffic_3j",
+      "scenario_id": "corridor_low",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "independent_adaptive",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.25,
+      "avg_queue": 8.6,
+      "max_queue": 13,
+      "total_stops": 44,
+      "avg_travel_time": 13.5,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.061,
+      "emergency_clearance_time": 4.05,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "ADAPTIVE NORTH YELLOW",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE NORTH YELLOW"
+      ]
+    },
+    {
+      "experiment": "low_traffic_3j",
+      "scenario_id": "corridor_low",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.26,
+      "avg_queue": 8.6,
+      "max_queue": 13,
+      "total_stops": 46,
+      "avg_travel_time": 12.6,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.061,
+      "emergency_clearance_time": 4.481,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "GREEN WAVE NORTH (Off 8.5s)",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "low_traffic_3j",
+      "scenario_id": "corridor_low",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated_emergency",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.25,
+      "avg_queue": 8.6,
+      "max_queue": 13,
+      "total_stops": 41,
+      "avg_travel_time": 13.5,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.061,
+      "emergency_clearance_time": 3.713,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "EMERGENCY: NORTH",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "low_traffic_3j",
+      "scenario_id": "corridor_low",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "fixed",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.34,
+      "avg_queue": 8.2,
+      "max_queue": 12,
+      "total_stops": 40,
+      "avg_travel_time": 13.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.142,
+      "emergency_clearance_time": 4.163,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "EAST GREEN",
+        "SOUTH GREEN",
+        "WEST GREEN"
+      ]
+    },
+    {
+      "experiment": "low_traffic_3j",
+      "scenario_id": "corridor_low",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "independent_adaptive",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.33,
+      "avg_queue": 8.3,
+      "max_queue": 13,
+      "total_stops": 43,
+      "avg_travel_time": 14.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.142,
+      "emergency_clearance_time": 4.013,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "ADAPTIVE NORTH YELLOW",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN"
+      ]
+    },
+    {
+      "experiment": "low_traffic_3j",
+      "scenario_id": "corridor_low",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.34,
+      "avg_queue": 8.4,
+      "max_queue": 14,
+      "total_stops": 47,
+      "avg_travel_time": 13.9,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.142,
+      "emergency_clearance_time": 4.3,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "GREEN WAVE NORTH (Off 8.5s)",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "low_traffic_3j",
+      "scenario_id": "corridor_low",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated_emergency",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.33,
+      "avg_queue": 8.4,
+      "max_queue": 14,
+      "total_stops": 42,
+      "avg_travel_time": 14.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.142,
+      "emergency_clearance_time": 3.719,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "EMERGENCY: NORTH",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "medium_traffic_3j",
+      "scenario_id": "corridor_medium",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "fixed",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.17,
+      "avg_queue": 8.8,
+      "max_queue": 15,
+      "total_stops": 45,
+      "avg_travel_time": 13.4,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.039,
+      "emergency_clearance_time": 4.506,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "EAST GREEN",
+        "SOUTH GREEN",
+        "WEST GREEN"
+      ]
+    },
+    {
+      "experiment": "medium_traffic_3j",
+      "scenario_id": "corridor_medium",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "independent_adaptive",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.16,
+      "avg_queue": 8.8,
+      "max_queue": 15,
+      "total_stops": 53,
+      "avg_travel_time": 13.5,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.038,
+      "emergency_clearance_time": 4.05,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "ADAPTIVE NORTH YELLOW",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN"
+      ]
+    },
+    {
+      "experiment": "medium_traffic_3j",
+      "scenario_id": "corridor_medium",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.17,
+      "avg_queue": 8.8,
+      "max_queue": 14,
+      "total_stops": 54,
+      "avg_travel_time": 12.6,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.039,
+      "emergency_clearance_time": 4.481,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "GREEN WAVE NORTH (Off 8.5s)",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "medium_traffic_3j",
+      "scenario_id": "corridor_medium",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated_emergency",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.16,
+      "avg_queue": 8.8,
+      "max_queue": 15,
+      "total_stops": 49,
+      "avg_travel_time": 13.5,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.038,
+      "emergency_clearance_time": 3.713,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "EMERGENCY: NORTH",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "medium_traffic_3j",
+      "scenario_id": "corridor_medium",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "fixed",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.23,
+      "avg_queue": 8.3,
+      "max_queue": 13,
+      "total_stops": 45,
+      "avg_travel_time": 13.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.097,
+      "emergency_clearance_time": 4.163,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "EAST GREEN",
+        "SOUTH GREEN",
+        "WEST GREEN"
+      ]
+    },
+    {
+      "experiment": "medium_traffic_3j",
+      "scenario_id": "corridor_medium",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "independent_adaptive",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.23,
+      "avg_queue": 8.6,
+      "max_queue": 14,
+      "total_stops": 50,
+      "avg_travel_time": 14.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.099,
+      "emergency_clearance_time": 4.013,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "ADAPTIVE NORTH YELLOW",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN"
+      ]
+    },
+    {
+      "experiment": "medium_traffic_3j",
+      "scenario_id": "corridor_medium",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.23,
+      "avg_queue": 8.9,
+      "max_queue": 16,
+      "total_stops": 56,
+      "avg_travel_time": 13.9,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.097,
+      "emergency_clearance_time": 4.3,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "GREEN WAVE NORTH (Off 8.5s)",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "medium_traffic_3j",
+      "scenario_id": "corridor_medium",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated_emergency",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.23,
+      "avg_queue": 8.8,
+      "max_queue": 16,
+      "total_stops": 51,
+      "avg_travel_time": 14.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.099,
+      "emergency_clearance_time": 3.719,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "EMERGENCY: NORTH",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "heavy_traffic_4j",
+      "scenario_id": "corridor_heavy",
+      "num_junctions": 4,
+      "spacing": 120.0,
+      "mode": "fixed",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.17,
+      "avg_queue": 9.0,
+      "max_queue": 15,
+      "total_stops": 51,
+      "avg_travel_time": 13.4,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.035,
+      "emergency_clearance_time": 4.506,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "EAST GREEN",
+        "SOUTH GREEN",
+        "WEST GREEN",
+        "NORTH GREEN"
+      ]
+    },
+    {
+      "experiment": "heavy_traffic_4j",
+      "scenario_id": "corridor_heavy",
+      "num_junctions": 4,
+      "spacing": 120.0,
+      "mode": "independent_adaptive",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.16,
+      "avg_queue": 9.0,
+      "max_queue": 15,
+      "total_stops": 55,
+      "avg_travel_time": 13.5,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.034,
+      "emergency_clearance_time": 4.05,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "ALL RED CLEARANCE",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN"
+      ]
+    },
+    {
+      "experiment": "heavy_traffic_4j",
+      "scenario_id": "corridor_heavy",
+      "num_junctions": 4,
+      "spacing": 120.0,
+      "mode": "coordinated",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.17,
+      "avg_queue": 8.8,
+      "max_queue": 15,
+      "total_stops": 57,
+      "avg_travel_time": 12.6,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.034,
+      "emergency_clearance_time": 4.481,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "GREEN WAVE NORTH (Off 8.5s)",
+        "GREEN WAVE WEST YELLOW",
+        "GREEN WAVE WEST (Off 25.5s)"
+      ]
+    },
+    {
+      "experiment": "heavy_traffic_4j",
+      "scenario_id": "corridor_heavy",
+      "num_junctions": 4,
+      "spacing": 120.0,
+      "mode": "coordinated_emergency",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.16,
+      "avg_queue": 9.0,
+      "max_queue": 15,
+      "total_stops": 60,
+      "avg_travel_time": 13.5,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.034,
+      "emergency_clearance_time": 3.713,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "EMERGENCY: NORTH",
+        "GREEN WAVE WEST YELLOW",
+        "GREEN WAVE WEST (Off 25.5s)"
+      ]
+    },
+    {
+      "experiment": "heavy_traffic_4j",
+      "scenario_id": "corridor_heavy",
+      "num_junctions": 4,
+      "spacing": 120.0,
+      "mode": "fixed",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.23,
+      "avg_queue": 8.6,
+      "max_queue": 15,
+      "total_stops": 51,
+      "avg_travel_time": 13.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.089,
+      "emergency_clearance_time": 4.163,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "EAST GREEN",
+        "SOUTH GREEN",
+        "WEST GREEN",
+        "NORTH GREEN"
+      ]
+    },
+    {
+      "experiment": "heavy_traffic_4j",
+      "scenario_id": "corridor_heavy",
+      "num_junctions": 4,
+      "spacing": 120.0,
+      "mode": "independent_adaptive",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.23,
+      "avg_queue": 8.7,
+      "max_queue": 15,
+      "total_stops": 53,
+      "avg_travel_time": 14.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.087,
+      "emergency_clearance_time": 4.013,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "ALL RED CLEARANCE",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN"
+      ]
+    },
+    {
+      "experiment": "heavy_traffic_4j",
+      "scenario_id": "corridor_heavy",
+      "num_junctions": 4,
+      "spacing": 120.0,
+      "mode": "coordinated",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.23,
+      "avg_queue": 8.7,
+      "max_queue": 16,
+      "total_stops": 57,
+      "avg_travel_time": 13.9,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.087,
+      "emergency_clearance_time": 4.3,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "GREEN WAVE NORTH (Off 8.5s)",
+        "GREEN WAVE WEST YELLOW",
+        "GREEN WAVE WEST (Off 25.5s)"
+      ]
+    },
+    {
+      "experiment": "heavy_traffic_4j",
+      "scenario_id": "corridor_heavy",
+      "num_junctions": 4,
+      "spacing": 120.0,
+      "mode": "coordinated_emergency",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.23,
+      "avg_queue": 8.7,
+      "max_queue": 16,
+      "total_stops": 52,
+      "avg_travel_time": 14.0,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.087,
+      "emergency_clearance_time": 3.719,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "EMERGENCY: NORTH",
+        "GREEN WAVE WEST YELLOW",
+        "GREEN WAVE WEST (Off 25.5s)"
+      ]
+    },
+    {
+      "experiment": "ambulance_corridor",
+      "scenario_id": "ambulance_red",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "fixed",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.13,
+      "avg_queue": 9.3,
+      "max_queue": 16,
+      "total_stops": 48,
+      "avg_travel_time": 14.1,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.045,
+      "emergency_clearance_time": 4.492,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "EAST GREEN",
+        "SOUTH GREEN",
+        "WEST GREEN"
+      ]
+    },
+    {
+      "experiment": "ambulance_corridor",
+      "scenario_id": "ambulance_red",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "independent_adaptive",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.13,
+      "avg_queue": 9.3,
+      "max_queue": 16,
+      "total_stops": 52,
+      "avg_travel_time": 14.7,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.045,
+      "emergency_clearance_time": 5.175,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "ADAPTIVE NORTH GREEN",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN"
+      ]
+    },
+    {
+      "experiment": "ambulance_corridor",
+      "scenario_id": "ambulance_red",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.13,
+      "avg_queue": 9.3,
+      "max_queue": 15,
+      "total_stops": 60,
+      "avg_travel_time": 13.3,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.043,
+      "emergency_clearance_time": 5.15,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "GREEN WAVE NORTH (Off 8.5s)",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "ambulance_corridor",
+      "scenario_id": "ambulance_red",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated_emergency",
+      "seed": 2026,
+      "sim_time": 15.0,
+      "avg_delay": 0.13,
+      "avg_queue": 9.3,
+      "max_queue": 16,
+      "total_stops": 62,
+      "avg_travel_time": 13.3,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.043,
+      "emergency_clearance_time": 3.621,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "EMERGENCY: SOUTH",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "ambulance_corridor",
+      "scenario_id": "ambulance_red",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "fixed",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.2,
+      "avg_queue": 9.3,
+      "max_queue": 17,
+      "total_stops": 47,
+      "avg_travel_time": 12.4,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.107,
+      "emergency_clearance_time": 3.458,
+      "total_completed": 2,
+      "logic_verified": true,
+      "sample_phases": [
+        "EAST GREEN",
+        "SOUTH GREEN",
+        "WEST GREEN"
+      ]
+    },
+    {
+      "experiment": "ambulance_corridor",
+      "scenario_id": "ambulance_red",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "independent_adaptive",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.2,
+      "avg_queue": 9.5,
+      "max_queue": 17,
+      "total_stops": 56,
+      "avg_travel_time": 13.6,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.107,
+      "emergency_clearance_time": 4.721,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "ADAPTIVE NORTH GREEN",
+        "ADAPTIVE EAST GREEN",
+        "ADAPTIVE EAST GREEN"
+      ]
+    },
+    {
+      "experiment": "ambulance_corridor",
+      "scenario_id": "ambulance_red",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.2,
+      "avg_queue": 9.4,
+      "max_queue": 16,
+      "total_stops": 58,
+      "avg_travel_time": 12.7,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.107,
+      "emergency_clearance_time": 4.708,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "GREEN WAVE NORTH (Off 8.5s)",
+        "GREEN WAVE WEST YELLOW"
+      ]
+    },
+    {
+      "experiment": "ambulance_corridor",
+      "scenario_id": "ambulance_red",
+      "num_junctions": 3,
+      "spacing": 120.0,
+      "mode": "coordinated_emergency",
+      "seed": 2127,
+      "sim_time": 15.0,
+      "avg_delay": 0.2,
+      "avg_queue": 9.4,
+      "max_queue": 16,
+      "total_stops": 57,
+      "avg_travel_time": 12.7,
+      "ambulance_travel_time": 15.0,
+      "cross_traffic_delay": 0.107,
+      "emergency_clearance_time": 3.279,
+      "total_completed": 1,
+      "logic_verified": true,
+      "sample_phases": [
+        "GREEN WAVE EAST (Off 0.0s)",
+        "EMERGENCY: WEST",
+        "EMERGENCY: NORTH"
+      ]
+    }
+  ]
+}

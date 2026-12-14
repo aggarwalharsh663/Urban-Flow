@@ -9,10 +9,19 @@ frontend/.output/
 # Large binaries & model weights
 backend/yolov8m.pt
 backend/yolov8s.pt
+backend/urbanflow_sim_trained.pt
 *.exe
 *.zip
 *.log
 backend/backend.log
+
+# Training artifacts & analysis cache
+backend/.analysis_cache/
+VIT_SimTraining/clips/
+VIT_SimTraining/dataset/
+VIT_SimTraining/runs/
+VIT_SimTraining/eval_out*/
+VIT_SimTraining/data.yaml
 
 # Uploads & reports
 backend/uploads/*

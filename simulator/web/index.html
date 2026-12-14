@@ -1,0 +1,238 @@
+<!--
+  Urban Flow - Adaptive Traffic Signal System
+  Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+
+  Original Author & Sole Intellectual Property Owner: Urban Flow
+  Any additions, modifications, or contributed files to this project automatically
+  and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+-->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TRAFFIC COMMAND: Urban Flow</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div id="canvas-container"></div>
+  <div id="crosshair"></div>
+  <div id="toast" class="toast"></div>
+
+  <div id="hud">
+    <!-- TOP BAR -->
+    <div class="topbar interactive">
+      <div class="brand">
+        <div>
+          <div class="brand-title">TRAFFIC COMMAND</div>
+          <div class="brand-sub" id="hud-scenario-label">NORMAL CITY • FIXED</div>
+        </div>
+      </div>
+
+      <div class="pill-group">
+        <button class="btn active" data-cam="free">Free Fly</button>
+        <button class="btn" data-cam="top">Traffic Control</button>
+      </div>
+
+      <div class="pill-group">
+        <button class="btn" id="btn-pause">⏸ Pause</button>
+        <select id="speed-select" class="btn" style="background:#0f172a;">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="5">5x</option>
+        </select>
+        <button class="btn" id="btn-restart">↻ Restart</button>
+      </div>
+
+      <div class="pill-group">
+        <button class="btn" id="btn-scenarios">Scenarios</button>
+        <button class="btn gold" id="btn-capture-clips">🎥 Record 4-Side Clips</button>
+        <button class="btn" id="btn-toggle-hud">HUD</button>
+      </div>
+    </div>
+
+    <!-- MAIN LEFT & RIGHT PANELS -->
+    <div class="main-hud">
+      <!-- LEFT PANEL: TRAFFIC CONTROL & SIGNALS -->
+      <div class="side-panel interactive" id="left-panel">
+        <div class="section-title">
+          <span>Signal Controller</span>
+          <span id="sim-clock">00:00</span>
+        </div>
+
+        <div class="pill-group">
+          <button class="btn mode-btn active" data-mode="fixed">Fixed</button>
+          <button class="btn mode-btn" data-mode="coordinated">Coord</button>
+        </div>
+
+        <div id="emergency-alert-box" class="emergency-banner" style="display:none;"></div>
+
+        <div class="stat-grid">
+          <div class="stat-card">
+            <div class="stat-label">Phase</div>
+            <div class="stat-val" id="sig-phase" style="font-size:11px;color:var(--accent-2);">NORTH GREEN</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Remaining</div>
+            <div class="stat-val" id="sig-rem">12.0s</div>
+          </div>
+        </div>
+
+        <div class="section-title"><span>Emergency Dispatch</span></div>
+        <div class="pill-group">
+          <select id="emg-type" class="btn" style="background:#0f172a;">
+            <option value="Ambulance">🚑 Ambulance</option>
+            <option value="Fire Truck">🚒 Fire Truck</option>
+            <option value="Police">🚓 Police</option>
+          </select>
+          <select id="emg-dir" class="btn" style="background:#0f172a;">
+            <option value="SOUTH">South</option>
+            <option value="NORTH">North</option>
+            <option value="EAST">East</option>
+            <option value="WEST">West</option>
+          </select>
+          <button class="btn warn" id="btn-spawn-emg">Dispatch</button>
+        </div>
+      </div>
+
+      <!-- RIGHT PANEL: DASHBOARD / GENERATOR -->
+      <div class="side-panel interactive" id="right-panel">
+        <div class="tab-bar">
+          <button class="tab-btn active" data-tab="dash">Dashboard</button>
+          <button class="tab-btn" data-tab="gen">Traffic Gen</button>
+        </div>
+
+        <!-- TAB 1: DASHBOARD -->
+        <div id="tab-dash">
+          <div class="stat-grid">
+            <div class="stat-card"><div class="stat-label">Active / Total</div><div class="stat-val" id="m-total">0 / 0</div></div>
+            <div class="stat-card"><div class="stat-label">Throughput</div><div class="stat-val" id="m-tput">0 /hr</div></div>
+            <div class="stat-card"><div class="stat-label">Avg Delay</div><div class="stat-val" id="m-avgd">0.0s</div></div>
+            <div class="stat-card"><div class="stat-label">Max Delay</div><div class="stat-val" id="m-maxd">0.0s</div></div>
+            <div class="stat-card"><div class="stat-label">Avg Queue</div><div class="stat-val" id="m-avgq">0.0</div></div>
+            <div class="stat-card"><div class="stat-label">Max Queue</div><div class="stat-val" id="m-maxq">0</div></div>
+            <div class="stat-card"><div class="stat-label">Stopped / Stops</div><div class="stat-val" id="m-stops">0 / 0</div></div>
+            <div class="stat-card"><div class="stat-label">Density</div><div class="stat-val" id="m-dens">0 /km</div></div>
+          </div>
+
+          <div class="section-title" style="margin-top:8px;"><span>By Vehicle Class (Count / Avg Wait)</span></div>
+          <div id="class-breakdown" style="font-size:11px;line-height:1.6;"></div>
+
+          <div class="section-title" style="margin-top:8px;"><span>Queue & Approach (INT_B)</span></div>
+          <div id="dir-queues" style="font-size:11px;line-height:1.6;"></div>
+
+          <div class="section-title" style="margin-top:8px;"><span>Emergency vs Normal Travel</span></div>
+          <div id="emg-compare" style="font-size:11px;color:#cbd5e1;"></div>
+        </div>
+
+        <!-- TAB 2: TRAFFIC GENERATOR -->
+        <div id="tab-gen" style="display:none;">
+          <div class="pill-group" style="margin-bottom:6px;">
+            <button class="btn preset-btn" data-preset="low">Low</button>
+            <button class="btn preset-btn active" data-preset="normal">Normal</button>
+            <button class="btn preset-btn" data-preset="heavy">Heavy</button>
+            <button class="btn preset-btn" data-preset="extreme">Extreme</button>
+            <button class="btn" id="btn-toggle-spawn">Pause Spawn</button>
+          </div>
+          <div id="gen-sliders"></div>
+        </div>
+
+        <!-- TAB 3: EVENT LOG -->
+        <div id="tab-log" style="display:none;">
+          <div class="section-title"><span>Real-Time Event Log</span></div>
+          <div class="event-log" id="event-log"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- BOTTOM BAR -->
+    <div class="bottombar">
+      <div class="inspector-card interactive" id="vehicle-inspector">
+        <div style="font-size:11px;color:var(--accent);font-weight:800;">VEHICLE INSPECTOR</div>
+        <div id="inspector-body" style="font-size:12px;margin-top:3px;color:var(--muted);">Hover or fly near any vehicle.</div>
+      </div>
+
+      <div class="replay-bar interactive" id="replay-bar">
+        <span style="color:var(--accent-2);font-weight:800;">REPLAY</span>
+        <button class="btn" id="rep-play">Play/Pause</button>
+        <input type="range" id="rep-scrub" min="0" max="100" value="0" style="width:160px;">
+        <span id="rep-label">0/0</span>
+        <button class="btn warn" id="rep-exit">Exit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SCENARIOS MODAL -->
+  <div class="modal-backdrop" id="modal-scenarios">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">Select Traffic Scenario</div>
+        <button class="btn warn" onclick="closeModals()">Close</button>
+      </div>
+      <div class="scenario-grid" id="scenario-grid"></div>
+    </div>
+  </div>
+
+  <!-- CUSTOM SCENARIO BUILDER MODAL -->
+  <div class="modal-backdrop" id="modal-custom">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">Custom Scenario Builder</div>
+        <button class="btn warn" onclick="closeModals()">Close</button>
+      </div>
+      <div id="custom-builder-body"></div>
+      <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:10px;">
+        <button class="btn active" id="btn-start-custom" style="padding:8px 18px;font-size:14px;">START SIMULATION</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- COMPARISON & EXPORT MODAL -->
+  <div class="modal-backdrop" id="modal-compare">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">Performance Comparison & Data Export</div>
+        <button class="btn warn" onclick="closeModals()">Close</button>
+      </div>
+      <p style="color:var(--muted);margin-bottom:8px;">Run the same scenario under Fixed and Coordinated modes to compare performance side-by-side.</p>
+      <table class="comp-table" id="comp-table"></table>
+      <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div id="sumo-status-text" style="font-size:12px;color:var(--muted);">Checking SUMO/TraCI...</div>
+        <div class="pill-group">
+          <button class="btn" id="btn-sumo-gen">Generate SUMO Corridor (.sumocfg)</button>
+          <button class="btn gold" id="btn-export-now">Export results.csv & results.json</button>
+        </div>
+      </div>
+      <div id="export-result-msg" style="margin-top:8px;font-size:12px;color:var(--green);"></div>
+    </div>
+  </div>
+
+  <!-- 4-SIDE SYNCHRONIZED CCTV CLIP MODAL -->
+  <div class="modal-backdrop" id="modal-clips">
+    <div class="modal" style="width:min(920px,95vw);">
+      <div class="modal-header">
+        <div class="modal-title" id="clips-modal-title">4-Side Synchronized Road Clips</div>
+        <button class="btn warn" onclick="closeModals()">Close</button>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px;">
+        <div><div class="stat-label" style="margin-bottom:3px;">NORTH APPROACH</div><canvas id="clip-cv-north" width="1920" height="1080" style="width:100%;border-radius:6px;border:1px solid var(--border);background:#000;"></canvas></div>
+        <div><div class="stat-label" style="margin-bottom:3px;">SOUTH APPROACH</div><canvas id="clip-cv-south" width="1920" height="1080" style="width:100%;border-radius:6px;border:1px solid var(--border);background:#000;"></canvas></div>
+        <div><div class="stat-label" style="margin-bottom:3px;">EAST APPROACH</div><canvas id="clip-cv-east" width="1920" height="1080" style="width:100%;border-radius:6px;border:1px solid var(--border);background:#000;"></canvas></div>
+        <div><div class="stat-label" style="margin-bottom:3px;">WEST APPROACH</div><canvas id="clip-cv-west" width="1920" height="1080" style="width:100%;border-radius:6px;border:1px solid var(--border);background:#000;"></canvas></div>
+      </div>
+      <div id="clips-status" style="margin-top:10px;font-size:12px;color:var(--accent-2);">Recording synchronized 4-side views...</div>
+      <div id="clips-downloads" class="pill-group" style="margin-top:8px;"></div>
+    </div>
+  </div>
+
+  <script src="/vendor/three.min.js"></script>
+  <script src="/js/city.js"></script>
+  <script src="/js/vehicles.js"></script>
+  <script src="/js/player.js"></script>
+  <script src="/js/capture.js"></script>
+  <script src="/js/ui.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

@@ -172,6 +172,32 @@ app.add_middleware(
 )
 
 
+def _compute_index_script_hashes() -> str:
+    import base64 as _b64
+    import hashlib as _hl
+    candidates = [
+        Path(__file__).resolve().parent.parent / "frontend" / "dist" / "client" / "index.html",
+        Path(os.getenv("LOCALAPPDATA", "")) / "Programs" / "Urban Flow" / "frontend" / "dist" / "client" / "index.html",
+    ]
+    idx_file = next((p for p in candidates if p.is_file()), None)
+    if not idx_file:
+        return ""
+    try:
+        html = idx_file.read_text(encoding="utf-8")
+        scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, re.S)
+        # HTML5 parser replaces U+0000 with U+FFFD in script text before CSP hash evaluation
+        hashes = [
+            f"'sha256-{_b64.b64encode(_hl.sha256(s.replace(chr(0), chr(0xFFFD)).encode('utf-8')).digest()).decode()}'"
+            for s in scripts
+        ]
+        return (" " + " ".join(hashes)) if hashes else ""
+    except Exception:
+        return ""
+
+
+_INDEX_SCRIPT_CSP_HASHES = _compute_index_script_hashes()
+
+
 # 2. Security Headers & CSRF / Origin Validation Middleware (Finding 1 & 9)
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
@@ -216,9 +242,10 @@ async def security_middleware(request: Request, call_next):
             "default-src 'self'; "
             "img-src 'self' data: blob:; "
             "media-src 'self' blob:; "
-            "script-src 'self'; "
+            f"script-src 'self'{_INDEX_SCRIPT_CSP_HASHES}; "
             "style-src 'self' 'unsafe-inline'; "
             "font-src 'self' data:; "
+            "frame-src 'self' http://127.0.0.1:8765 http://localhost:8765; "
             "connect-src 'self'"
         )
     return response
@@ -460,6 +487,8 @@ async def serve_upload(
         parts = authorization.strip().split()
         if len(parts) == 2 and parts[0].lower() == "bearer":
             token = parts[1]
+    if not token:
+        token = request.cookies.get("urban_flow_token")
 
     has_auth = bool(token and verify_token_scope(token, SCOPE_READ))
     has_ticket = bool(ticket and verify_media_ticket(filename, ticket))
@@ -870,6 +899,15 @@ async def analyse_multi_video_endpoint(
         report["directional_metrics"] = result.get("directional_metrics", {})
         report["annotated_files"] = result.get("annotated_files", {})
         report["original_files"] = {d: f"/uploads/{p.name}" for d, p in saved_paths.items() if p}
+        try:
+            target_jid = junction_name if junction_name in GLOBAL_TRAFFIC_INPUT.valid_junctions else "INT_B"
+            obs_bundle = GLOBAL_TRAFFIC_INPUT.ingest_camera_analysis(
+                junction_id=target_jid,
+                analysis_result=result,
+            )
+            report["normalized_observation"] = obs_bundle
+        except Exception as obs_exc:
+            logger.warning("Normalized camera observation ingestion skipped: %s", obs_exc)
         cleanup_storage(UPLOAD_DIR, REPORT_DIR)
         return save_report_atomic(report, REPORT_DIR, source_channel="api")
     except HTTPException:
@@ -1014,6 +1052,351 @@ def get_directions(
     return {"directions": list(DIRECTIONS)}
 
 
+TRAFFIC_SIM_BASE = "http://127.0.0.1:8765"
+from sim_bridge_client import SimBridgeClient
+from services.traffic_input import TrafficInputManager
+from services.corridor_runtime import CorridorRuntime
+
+SIM_BRIDGE_CLIENT = SimBridgeClient(base_url=TRAFFIC_SIM_BASE, timeout=1.5)
+GLOBAL_TRAFFIC_INPUT = TrafficInputManager()
+GLOBAL_CORRIDOR_RUNTIME = CorridorRuntime()
+
+
+def _proxy_sim_request(path: str, payload: dict | None = None) -> tuple[int, dict]:
+    import json as _json
+    import urllib.error as _urlerr
+    import urllib.request as _urlreq
+
+    url = f"{TRAFFIC_SIM_BASE}{path}"
+    headers = {"Accept": "application/json", "Origin": TRAFFIC_SIM_BASE}
+    data = None
+    method = "GET"
+    if payload is not None:
+        method = "POST"
+        data = _json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = _urlreq.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _urlreq.urlopen(req, timeout=1.5) as resp:
+            return resp.status, _json.loads(resp.read().decode("utf-8"))
+    except _urlerr.HTTPError as he:
+        try:
+            body = _json.loads(he.read().decode("utf-8"))
+        except Exception:
+            body = {"ok": False, "msg": str(he)}
+        return he.code, body
+    except Exception:
+        return 503, {"ok": False, "connected": False, "msg": "3D TrafficSimulator is not running on 127.0.0.1:8765"}
+
+
+@app.get("/api/simulator/state")
+async def get_simulator_state(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+):
+    enforce_rate_limit(request, category="general")
+    code, body = _proxy_sim_request("/api/state")
+    if code == 200:
+        return {"connected": True, "state": body}
+    return {"connected": False, "state": None, "msg": body.get("msg", "Offline")}
+
+
+@app.post("/api/simulator/corridor")
+async def sync_simulator_corridor(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corridor payload must be an object")
+    code, body = _proxy_sim_request("/api/corridor", payload)
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=body.get("msg", "Failed to configure simulator corridor"))
+    return body
+
+
+@app.post("/api/simulator/select_junction")
+async def select_simulator_junction(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    if not isinstance(payload, dict) or not payload.get("int_id"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="int_id is required")
+    code, body = _proxy_sim_request("/api/select_junction", {"int_id": str(payload["int_id"])})
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=body.get("msg", "Failed to select junction"))
+    return body
+
+
+@app.get("/api/v1/bridge/health")
+async def bridge_health(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+):
+    enforce_rate_limit(request, category="general")
+    _, body = SIM_BRIDGE_CLIENT.check_health()
+    return body
+
+
+@app.get("/api/v1/bridge/junctions")
+async def bridge_junctions(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+):
+    enforce_rate_limit(request, category="general")
+    code, body = SIM_BRIDGE_CLIENT.get_junction_states()
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=body.get("msg", "Failed to read junction states"))
+    return body
+
+
+@app.get("/api/v1/bridge/metrics")
+async def bridge_metrics(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+):
+    enforce_rate_limit(request, category="general")
+    code, body = SIM_BRIDGE_CLIENT.get_metrics()
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=body.get("msg", "Failed to read simulation metrics"))
+    return body
+
+
+@app.post("/api/v1/bridge/signal-decision")
+async def bridge_signal_decision(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    code, body = SIM_BRIDGE_CLIENT.submit_signal_decision(payload)
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=body.get("msg", "Signal decision rejected"))
+    return body
+
+
+@app.post("/api/v1/bridge/platoon")
+async def bridge_platoon_event(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    code, body = SIM_BRIDGE_CLIENT.send_platoon_event(payload)
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=body.get("msg", "Platoon event rejected"))
+    return body
+
+
+@app.post("/api/v1/bridge/emergency")
+async def bridge_emergency_event(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    code, body = SIM_BRIDGE_CLIENT.send_emergency_event(payload)
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=body.get("msg", "Emergency event rejected"))
+    return body
+
+
+@app.post("/api/v1/bridge/control")
+async def bridge_control(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Control payload must be an object")
+    code, body = SIM_BRIDGE_CLIENT.control_simulation(str(payload.get("action", "")))
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=body.get("msg", "Control request rejected"))
+    return body
+
+
+@app.get("/api/v1/traffic-input/status")
+async def traffic_input_status(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+):
+    enforce_rate_limit(request, category="general")
+    return GLOBAL_TRAFFIC_INPUT.get_source_status()
+
+
+@app.post("/api/v1/traffic-input/source")
+async def traffic_input_set_source(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    if not isinstance(payload, dict) or "source" not in payload:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="source is required ('camera' or 'simulation')")
+    try:
+        active = GLOBAL_TRAFFIC_INPUT.set_active_source(str(payload["source"]))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    return {"ok": True, "active_source": active}
+
+
+@app.get("/api/v1/traffic-input/observations")
+async def traffic_input_observations(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    source: Optional[str] = Query(default=None),
+    junction_id: Optional[str] = Query(default=None),
+):
+    enforce_rate_limit(request, category="general")
+    target_src = (source or GLOBAL_TRAFFIC_INPUT.active_source).strip().lower()
+    if target_src == "simulation":
+        code, body = SIM_BRIDGE_CLIENT.get_junction_states(GLOBAL_TRAFFIC_INPUT.valid_junctions)
+        if code == 200 and isinstance(body.get("junctions"), list):
+            try:
+                GLOBAL_TRAFFIC_INPUT.ingest_simulation_states(body["junctions"])
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    try:
+        if junction_id:
+            obs = GLOBAL_TRAFFIC_INPUT.get_junction_observations(junction_id, source=target_src)
+            return {"active_source": GLOBAL_TRAFFIC_INPUT.active_source, "queried_source": target_src, "observation": obs}
+        return GLOBAL_TRAFFIC_INPUT.get_all_observations(source=target_src)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@app.post("/api/v1/traffic-input/camera")
+async def traffic_input_ingest_camera(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload must be an object")
+    try:
+        bundle = GLOBAL_TRAFFIC_INPUT.ingest_normalized_bundle(
+            junction_id=str(payload.get("junction_id", "")),
+            source="camera",
+            approaches=payload.get("approaches"),
+            timestamp=payload.get("timestamp"),
+            observation_id=payload.get("observation_id"),
+            expected_junction_id=payload.get("expected_junction_id"),
+        )
+        return {"ok": True, "observation": bundle}
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@app.get("/api/v1/corridor/dashboard-state")
+async def corridor_dashboard_state(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+):
+    enforce_rate_limit(request, category="general")
+    sim_code, sim_state = SIM_BRIDGE_CLIENT.get_state()
+    sim_connected = sim_code == 200 and isinstance(sim_state, dict)
+
+    if sim_connected and GLOBAL_TRAFFIC_INPUT.active_source == "simulation":
+        j_code, j_body = SIM_BRIDGE_CLIENT.get_junction_states(GLOBAL_TRAFFIC_INPUT.valid_junctions)
+        if j_code == 200 and isinstance(j_body.get("junctions"), list):
+            try:
+                GLOBAL_TRAFFIC_INPUT.ingest_simulation_states(j_body["junctions"])
+            except ValueError as exc:
+                logger.warning("Skipping invalid simulation state snapshot: %s", exc)
+
+    obs_all = GLOBAL_TRAFFIC_INPUT.get_all_observations()
+    source_status = GLOBAL_TRAFFIC_INPUT.get_source_status()
+    sim_signals = sim_state.get("signals") if sim_connected else None
+    runtime_eval = GLOBAL_CORRIDOR_RUNTIME.evaluate(obs_all.get("junctions", {}), sim_signals=sim_signals)
+
+    return {
+        "bridge_health": SIM_BRIDGE_CLIENT.get_health_status(),
+        "simulator": {
+            "connected": sim_connected,
+            "url": TRAFFIC_SIM_BASE,
+            "state": sim_state if sim_connected else None,
+        },
+        "traffic_input": {
+            **source_status,
+            "observations": obs_all.get("junctions", {}),
+        },
+        **runtime_eval,
+    }
+
+
+@app.post("/api/v1/corridor/control-mode")
+async def corridor_set_control_mode(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    if not isinstance(payload, dict) or "mode" not in payload:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="mode is required")
+    try:
+        mode = GLOBAL_CORRIDOR_RUNTIME.set_control_mode(str(payload["mode"]))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    # Sync simulator mode when connected (fixed vs coordinated)
+    sim_mode = "fixed" if mode in ("fixed", "independent_adaptive") else "coordinated"
+    SIM_BRIDGE_CLIENT._request("POST", "/api/signal_mode", {"mode": sim_mode})
+    return {"ok": True, "control_mode": mode, "simulator_signal_mode": sim_mode}
+
+
+@app.post("/api/v1/corridor/scenario")
+async def corridor_select_scenario(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json()
+    if not isinstance(payload, dict) or not payload.get("scenario"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="scenario is required")
+    sc_id = str(payload["scenario"]).strip()
+    GLOBAL_CORRIDOR_RUNTIME.scenario = sc_id
+    code, body = SIM_BRIDGE_CLIENT._request("POST", "/api/scenario", {"scenario": sc_id})
+    if code >= 400:
+        return {"ok": False, "scenario": sc_id, "simulator_synced": False, "msg": body.get("msg", "Simulator offline")}
+    return {"ok": True, "scenario": sc_id, "simulator_synced": True}
+
+
+@app.post("/api/v1/corridor/emergency/simulate")
+async def corridor_simulate_emergency(
+    request: Request,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+):
+    enforce_rate_limit(request, category="general")
+    payload = await request.json() if await request.body() else {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload must be an object")
+    src = str(payload.get("source_junction", "INT_A"))
+    route = payload.get("destination_route", ["INT_A", "INT_B", "INT_C"])
+    app_dir = str(payload.get("approach", "NORTH")).upper()
+    eta = float(payload.get("eta_seconds", 6.0))
+    try:
+        res = GLOBAL_CORRIDOR_RUNTIME.trigger_simulated_emergency(
+            source_junction=src,
+            destination_route=route,
+            approach=app_dir,
+            eta_seconds=eta,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    ev = dict(res["event"])
+    ev["schema_version"] = "1.0.0"
+    ev["message_id"] = f"sim_emg_{ev['emergency_id']}"
+    sim_code, sim_body = SIM_BRIDGE_CLIENT.send_emergency_event(ev, GLOBAL_TRAFFIC_INPUT.valid_junctions)
+    return {"ok": True, **res, "simulator_forwarded": sim_code == 200, "simulator_response": sim_body}
+
+
 # --- Static Frontend SPA Mounting (Single-Process & Smart App Control Compliant Mode) ---
 _frontend_candidates = [
     Path(__file__).resolve().parent.parent / "frontend" / "dist" / "client",
@@ -1039,6 +1422,8 @@ if FRONTEND_DIST_DIR:
             index_file = FRONTEND_DIST_DIR / "index.html"
             if index_file.is_file():
                 response = FileResponse(index_file)
+                response.headers["Cache-Control"] = "no-store"
+                response.headers["Pragma"] = "no-cache"
                 try:
                     token = get_or_create_api_token()
                     response.set_cookie(

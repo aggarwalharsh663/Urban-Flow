@@ -17,19 +17,24 @@ import json
 import logging
 import math
 import os
+import shutil
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
 import cv2
 import numpy as np
-import torch
+try:
+    import torch
+except (ImportError, OSError):
+    torch = None
 
 try:
-    from services.stop_line import box_contact_point, draw_counting_zone, point_in_zone, resolve_counting_zone
+    from services.stop_line import box_contact_point, draw_counting_zone, on_other_side, point_in_zone, resolve_counting_zone, side_divider
 except ImportError:  # pragma: no cover - package-relative import when run from repo root
-    from backend.services.stop_line import box_contact_point, draw_counting_zone, point_in_zone, resolve_counting_zone
+    from backend.services.stop_line import box_contact_point, draw_counting_zone, on_other_side, point_in_zone, resolve_counting_zone, side_divider
 
 try:
     from scipy.optimize import linear_sum_assignment as _scipy_lsa  # optional
@@ -52,7 +57,6 @@ try:
         VEHICLE_CLASSES,
         _available_model_path,
         _get_model,
-        _intersection_over_union,
         _is_duplicate_or_enclosed,
         configure_pytorch_threads,
         get_inference_lock,
@@ -76,7 +80,6 @@ except ImportError:
         VEHICLE_CLASSES,
         _available_model_path,
         _get_model,
-        _intersection_over_union,
         _is_duplicate_or_enclosed,
         configure_pytorch_threads,
         get_inference_lock,
@@ -121,26 +124,12 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
 
 
 # YOLO input size for video frames (was a fixed 640, which missed small/distant vehicles).
-VIDEO_INFERENCE_IMGSZ = (_env_int("URBANFLOW_VIDEO_IMGSZ", 960, 320, 1280) // 32) * 32
+VIDEO_INFERENCE_IMGSZ = (_env_int("URBANFLOW_VIDEO_IMGSZ", 640, 320, 1280) // 32) * 32
 # Single whole-junction video: how densely to sample and how many frames at most.
 JUNCTION_VIDEO_SAMPLE_FPS = _env_float("URBANFLOW_JUNCTION_SAMPLE_FPS", 3.0, 0.5, 10.0)
 JUNCTION_VIDEO_MAX_FRAMES = _env_int("URBANFLOW_JUNCTION_MAX_FRAMES", 48, 4, 180)
 
 DIRECTIONS = ("North", "South", "East", "West")
-
-# Crowded queues: riders on motorcycles are often detected inside the box of a nearby
-# auto-rickshaw or car. They are separate vehicles and must not be dropped as "enclosed".
-VIDEO_MIN_CONFIDENCE = 0.12
-CLASS_MIN_CONFIDENCE = {"motorcycle": 0.12, "car": 0.15, "truck": 0.20, "bus": 0.20}
-
-
-def _is_same_vehicle(cand: dict, prev: dict) -> bool:
-    """True when two detections in one frame describe the same physical vehicle."""
-    a, b = cand["box"], prev["box"]
-    if cand["class"] != prev["class"] and "motorcycle" in (cand["class"], prev["class"]):
-        # A bike overlapping a car/auto is a separate vehicle unless the boxes nearly coincide
-        return _intersection_over_union(a, b) > 0.6
-    return _is_duplicate_or_enclosed(a, b)
 
 
 def validate_decoded_frame(
@@ -268,6 +257,7 @@ class CameraGeometry:
     """
 
     median_x: float = 0.60
+    median_x_top: Optional[float] = None  # divider x at the stop line, if it looks slanted
     horizon_y: float = 0.30
     edge_x: float = 0.02
     cross_traffic_y: float = 0.36
@@ -436,7 +426,41 @@ class VehicleTrack:
     direction_votes: list[str] = field(default_factory=list)
     zone_hits: int = 0  # sightings with the road contact point inside the counting zone
     zone_conf_max: float = 0.0
-    last_det_confidence: float = 0.0
+    other_side_hits: int = 0  # sightings behind the stop line but across the road divider
+    zone_first_y: Optional[float] = None  # road contact y at the first / latest sighting inside the zone
+    zone_last_y: Optional[float] = None
+    zone_deep_hits: int = 0  # zone sightings well inside the polygon (not on its border)
+
+
+_DEEP_MARGIN = float(os.environ.get('URBANFLOW_ZONE_BORDER_MARGIN', '0.035'))
+_RATIO0 = float(os.environ.get('URBANFLOW_TRACK_SIZE_RATIO', '2.5'))
+_DISTK = float(os.environ.get('URBANFLOW_TRACK_JUMP_LENGTHS', '6'))
+_ONE_SIGHTING_OK = os.environ.get('URBANFLOW_ONE_SIGHTING', '1') != '0'
+_MIN_ZONE_HITS = int(os.environ.get('URBANFLOW_MIN_ZONE_HITS', '2'))        # sightings inside the zone needed to count a vehicle
+_ONE_SIGHTING_CONF = float(os.environ.get('URBANFLOW_ONE_SIGHTING_CONF', '0.5'))
+_ONE_SIGHTING_ANYWHERE = os.environ.get('URBANFLOW_ONE_SIGHTING_ANYWHERE', '0') != '0'  # allow a single confident sighting in the middle of the clip
+_DETECT_CONF = float(os.environ.get('URBANFLOW_DETECT_CONF', '0.25'))      # detector confidence threshold for video clips
+_MIN_BOX_BASE = float(os.environ.get('URBANFLOW_MIN_BOX_PX', '12'))   # smallest box (at 1280 px width) that is trusted
+_MIN_BOX_FLOOR = int(os.environ.get('URBANFLOW_MIN_BOX_FLOOR', '6'))
+_MIN_SAMPLE_FPS = float(os.environ.get('URBANFLOW_MIN_SAMPLE_FPS', '0'))     # look at least this often (0 = use what the caller asks for)
+_EDGE_ASPECT = float(os.environ.get('URBANFLOW_EDGE_ASPECT', '4.5'))        # widest box shape trusted when the box touches the frame edge (a cut-off vehicle)
+_TWO_WHEELERS = {"motorcycle", "bicycle", "motorbike", "scooter", "bike"}
+
+
+def _box_area(b) -> float:
+    return max(1.0, float(b[2] - b[0])) * max(1.0, float(b[3] - b[1]))
+
+
+def _compatible_shapes(tr: "VehicleTrack", det_box, track_label: str, det_label: Optional[str],
+                       elapsed_scale: float = 1.0) -> bool:
+    """Same kind of vehicle (two-wheeler vs. four-wheeler) and a similar apparent size."""
+    if det_label is not None:
+        if (str(track_label).lower() in _TWO_WHEELERS) != (str(det_label).lower() in _TWO_WHEELERS):
+            return False
+    ratio = _box_area(det_box) / _box_area(tr.box)
+    # Apparent size can only change gradually between two samples (more if samples were missed)
+    limit = min(3.3, _RATIO0 + 0.5 * (max(1.0, elapsed_scale) - 1.0))
+    return (1.0 / limit) <= ratio <= limit
 
 
 class CentroidIoUTracker:
@@ -478,7 +502,9 @@ class CentroidIoUTracker:
         # Counting zone (pixel polygon in tracker coordinates). None keeps the legacy corridor filters.
         self.zone: Optional[np.ndarray] = None
         self.zone_source: Optional[str] = None
+        self.divider: Optional[tuple] = None
         self.zone_queue_samples: list[int] = []
+        self._det_label: Optional[str] = None
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -493,6 +519,14 @@ class CentroidIoUTracker:
         px, py = self._predict(tr, dt)
         dist = math.hypot(px - det_c[0], py - det_c[1])
         dx = abs(px - det_c[0])
+        # Identity gating: a track never jumps onto a vehicle of a very different size or kind
+        # (a near car cannot become a far-away bike), which kept re-labelling distant vehicles
+        # as "counted" and made counted vehicles look like they were moving the wrong way.
+        if not _compatible_shapes(tr, det_box, tr.label, self._det_label, scale):
+            return 999.0
+        # A vehicle travels only a few of its own lengths between samples
+        if dist > _DISTK * math.sqrt(_box_area(tr.box)) * math.sqrt(scale) + 0.03 * diag:
+            return 999.0
         # Spatial gating (scaled with elapsed time): prevents median / screen-edge jumps
         if dist > min(0.45 * diag, 0.12 * diag * scale) or dx > min(0.40 * w, 0.10 * w * scale):
             return 999.0
@@ -525,7 +559,6 @@ class CentroidIoUTracker:
             hits=1,
             direction=direction,
             direction_votes=[direction] if direction else [],
-            last_det_confidence=det["confidence"],
         )
 
     def _apply_match(self, tr: VehicleTrack, det: dict, centroid: tuple[float, float],
@@ -540,7 +573,6 @@ class CentroidIoUTracker:
                 tr.velocity = (0.5 * tr.velocity[0] + 0.5 * vx, 0.5 * tr.velocity[1] + 0.5 * vy)
         tr.box = list(det["box"])
         tr.centroid = centroid
-        tr.last_det_confidence = det["confidence"]
         tr.confidence = max(tr.confidence, det["confidence"])
         tr.last_seen_sec = timestamp_sec
         tr.disappeared = 0
@@ -564,6 +596,7 @@ class CentroidIoUTracker:
         for tr in reversed(self.retired_tracks[-200:]):
             if timestamp_sec - tr.last_seen_sec > self.reid_window_sec:
                 continue
+            self._det_label = det["class"]
             cost = self._association_cost(tr, det["box"], centroid, timestamp_sec, w, diag)
             if cost < best_cost:
                 best, best_cost = tr, cost
@@ -594,6 +627,7 @@ class CentroidIoUTracker:
             for r, tid in enumerate(track_ids):
                 tr = self.tracks[tid]
                 for c, det in enumerate(detections):
+                    self._det_label = det["class"]
                     costs[r, c] = self._association_cost(tr, det["box"], det_centroids[c], timestamp_sec, w, diag)
             for r, c in linear_assignment(costs):
                 if costs[r, c] > MAX_MATCH_COST:
@@ -637,15 +671,24 @@ class CentroidIoUTracker:
             current_stationary += 1
 
         if self.zone is not None:
-            # Queue = vehicles behind the stop line that are standing still / creeping (< 1.2% diag/s)
-            slow = 0.012 * diag  # px per second
+            # Queue = vehicles behind the stop line that are (nearly) standing still in this frame
+            slow = 0.03 * diag  # px per second
             in_zone_queue = 0
             for tr in self.tracks.values():
                 if tr.disappeared:
                     continue
-                if point_in_zone(self.zone, *box_contact_point(tr.box)):
+                contact = box_contact_point(tr.box)
+                if on_other_side(self.divider, *contact, margin=0.02 * w):
+                    tr.other_side_hits += 1
+                if point_in_zone(self.zone, *contact):
+                    if tr.zone_first_y is None:
+                        tr.zone_first_y = float(contact[1])
+                    tr.zone_last_y = float(contact[1])
                     tr.zone_hits += 1
-                    tr.zone_conf_max = max(tr.zone_conf_max, tr.last_det_confidence)
+                    if cv2.pointPolygonTest(self.zone.astype(np.float32).reshape(-1, 1, 2),
+                                            (float(contact[0]), float(contact[1])), True) >= _DEEP_MARGIN * h:
+                        tr.zone_deep_hits += 1
+                    tr.zone_conf_max = max(tr.zone_conf_max, tr.confidence)
                     if tr.hits >= 2 and math.hypot(*tr.velocity) < slow:
                         in_zone_queue += 1
             self.zone_queue_samples.append(in_zone_queue)
@@ -810,16 +853,37 @@ def _zone_summary_impl(self: "CentroidIoUTracker", video_duration_sec: float) ->
     diag = math.hypot(float(self.frame_width), h)
     move_thresh = max(self.min_displacement, 0.04 * diag)
 
+    clip_start = min((tr.first_seen_sec for tr in all_tracks), default=0.0)
+    clip_end = max((tr.last_seen_sec for tr in all_tracks), default=0.0)
+
     def in_zone_enough(tr: VehicleTrack) -> bool:
-        # Two sightings inside the zone, or one confident sighting (vehicle at the clip start/end)
-        return tr.zone_hits >= 2 or (tr.zone_hits >= 1 and tr.zone_conf_max >= 0.5)
+        # Mostly across the divider: an other-side vehicle that only strayed into the zone
+        if tr.other_side_hits and tr.other_side_hits >= tr.zone_hits:
+            return False
+        # A vehicle only grazing the border of the zone (cross traffic or a far vehicle beyond the
+        # zebra crossing) is not counted: it must have been seen clearly inside the zone.
+        if tr.zone_deep_hits == 0:
+            return False
+        # Two sightings inside the zone, or one confident sighting of a vehicle that was only on
+        # screen at the very start or very end of the clip. A single sighting in the middle of the
+        # clip is a flicker or a duplicate box, not a vehicle that waited behind the stop line.
+        if tr.zone_hits >= _MIN_ZONE_HITS:
+            return True
+        at_edge = _ONE_SIGHTING_ANYWHERE or tr.first_seen_sec <= clip_start + 1e-6 or tr.last_seen_sec >= clip_end - 1e-6
+        return _ONE_SIGHTING_OK and tr.zone_hits >= 1 and tr.zone_conf_max >= _ONE_SIGHTING_CONF and at_edge
 
     candidates = [tr for tr in all_tracks if in_zone_enough(tr)]
 
     # Approach traffic direction: the dominant vertical motion of moving zone vehicles.
     votes = 0.0
+    def zone_dy(tr: VehicleTrack) -> float:
+        # Travel measured inside the counting zone only (immune to a track drifting out of it)
+        if tr.zone_first_y is not None and tr.zone_last_y is not None:
+            return tr.zone_last_y - tr.zone_first_y
+        return tr.centroid[1] - tr.initial_centroid[1]
+
     for tr in candidates:
-        dy = tr.centroid[1] - tr.initial_centroid[1]
+        dy = zone_dy(tr)
         if abs(dy) >= move_thresh:
             votes += 1.0 if dy > 0 else -1.0
     flow_sign = 1.0 if votes > 0 else -1.0  # default: approach vehicles drive away from the camera
@@ -830,12 +894,7 @@ def _zone_summary_impl(self: "CentroidIoUTracker", video_duration_sec: float) ->
         if tr not in candidates:
             tr.is_opposing = True
             continue
-        dx = tr.centroid[0] - tr.initial_centroid[0]
-        dy = tr.centroid[1] - tr.initial_centroid[1]
-        if self.zone_source != "configured" and abs(dx) >= move_thresh and abs(dx) > 1.8 * abs(dy):
-            tr.is_cross_traffic = True
-            tr.is_opposing = True
-            continue
+        dy = zone_dy(tr)
         if votes != 0 and abs(dy) >= move_thresh and dy * flow_sign < 0:
             tr.is_opposing = True  # moving against the approach flow: opposite carriageway
             continue
@@ -934,7 +993,7 @@ def validate_directional_video(path: Path) -> tuple[int, int, float, int, float]
         cap.release()
 
 
-def analyse_directional_video_clip(
+def _analyse_directional_video_clip_impl(
     video_path: Path,
     direction: str,
     output_dir: Path,
@@ -965,11 +1024,19 @@ def analyse_directional_video_clip(
 
     # Compute bounded inference resolution (e.g. max 1280px maintaining aspect ratio)
     target_w, target_h, scale_x, scale_y = compute_inference_dimensions(orig_w, orig_h, max_inference_dim)
+    is_low_res = orig_w < 640
+    if is_low_res:
+        target_w = min(max_inference_dim, orig_w * 2)
+        target_h = min(max_inference_dim, orig_h * 2)
+        scale_x = orig_w / float(target_w)
+        scale_y = orig_h / float(target_h)
     needs_resize = (orig_w != target_w or orig_h != target_h)
+    infer_conf = min(_DETECT_CONF, 0.14) if is_low_res else _DETECT_CONF
 
     model = _get_model()
     set_inference_priority()
 
+    sample_fps = max(float(sample_fps), _MIN_SAMPLE_FPS)
     frame_interval = max(1, int(round(native_fps / sample_fps)))
     target_indices_list = list(range(0, frame_count, frame_interval))
     if not target_indices_list:
@@ -1006,6 +1073,7 @@ def analyse_directional_video_clip(
     zone_frames.clear()
     tracker.zone = zone
     tracker.zone_source = zone_source
+    tracker.divider = side_divider(geometry, zone, zone_source)
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -1032,39 +1100,20 @@ def analyse_directional_video_clip(
         if cancellation_check and cancellation_check():
             raise OperationCancelledError(f"Video processing cancelled during {norm_dir} analysis.")
 
-        # Enhance sub-600px / dark frames (e.g. 480x270 simulation or night clips) for inference only;
-        # keep curr_batch_frames untouched for clean preview annotation.
-        infer_scale = 2.0 if max(target_w, target_h) < 600 else 1.0
-        infer_frames = []
-        for f_img in curr_batch_frames:
-            work_img = (
-                cv2.resize(f_img, (int(round(target_w * infer_scale)), int(round(target_h * infer_scale))), interpolation=cv2.INTER_CUBIC)
-                if infer_scale != 1.0
-                else f_img
-            )
-            if float(work_img.mean()) < 110.0:
-                lab = cv2.cvtColor(work_img, cv2.COLOR_BGR2LAB)
-                l_ch, a_ch, b_ch = cv2.split(lab)
-                l_clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_ch)
-                work_img = cv2.cvtColor(cv2.merge([l_clahe, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
-            infer_frames.append(work_img)
-
         # Vectorized batch YOLO inference with PyTorch inference mode (zero autograd tracking memory)
-        with torch.inference_mode():
+        inference_ctx = torch.inference_mode() if torch is not None else nullcontext()
+        with inference_ctx:
             with get_inference_lock():
                 res_chunk = model.predict(
-                    infer_frames,
+                    curr_batch_frames,
                     verbose=False,
                     classes=DETECTION_CLASS_IDS,
-                    conf=VIDEO_MIN_CONFIDENCE,
-                    iou=0.45,
-                    max_det=300,
+                    conf=infer_conf,
                     imgsz=VIDEO_INFERENCE_IMGSZ,
-                    batch=len(infer_frames),
+                    batch=len(curr_batch_frames),
                 )
-        infer_frames.clear()
 
-        min_box_dim = max(6, int(round(12 * (target_w / 1280.0))))
+        min_box_dim = max(_MIN_BOX_FLOOR, int(round(_MIN_BOX_BASE * (target_w / 1280.0))))
 
         for res, frame_img, (timestamp_sec, f_idx) in zip(res_chunk, curr_batch_frames, curr_batch_meta):
             frame_candidates = []
@@ -1072,9 +1121,7 @@ def analyse_directional_video_clip(
                 cls_id = int(b.cls[0].item())
                 raw_label = res.names[cls_id]
                 conf = float(b.conf[0].item())
-                if conf < CLASS_MIN_CONFIDENCE.get(raw_label, 0.20):
-                    continue
-                box = [int(round(float(v) / infer_scale)) for v in b.xyxy[0].tolist()]
+                box = [int(v) for v in b.xyxy[0].tolist()]
 
                 # Avoid pedestrians (class 0)
                 if cls_id == 0:
@@ -1102,7 +1149,10 @@ def analyse_directional_video_clip(
                 if bw <= min_box_dim or bh <= min_box_dim:
                     continue
                 aspect = bw / float(bh)
-                if aspect < 0.25 or aspect > 4.5:
+                touches_edge = box[0] <= 2 or box[1] <= 2 or box[2] >= target_w - 3 or box[3] >= target_h - 3
+                max_aspect = max(4.5, _EDGE_ASPECT) if touches_edge else 4.5
+                min_aspect = 1.0 / max_aspect if touches_edge else 0.25
+                if aspect < min_aspect or aspect > max_aspect:
                     continue
 
                 orig_box = scale_box_to_original(box, scale_x, scale_y, orig_w=orig_w, orig_h=orig_h)
@@ -1118,7 +1168,7 @@ def analyse_directional_video_clip(
             # Suppress duplicates
             accepted_frame_dets = []
             for cand in sorted(frame_candidates, key=lambda item: item["confidence"], reverse=True):
-                if any(_is_same_vehicle(cand, prev) for prev in accepted_frame_dets):
+                if any(_is_duplicate_or_enclosed(cand["box"], prev["box"]) for prev in accepted_frame_dets):
                     continue
                 accepted_frame_dets.append(cand)
 
@@ -1189,8 +1239,7 @@ def analyse_directional_video_clip(
     approach_detections_for_viz = [
         {k: v for k, v in d.items() if k != "_track_id"}
         for d in rep_detections
-        if d.get("_track_id") in counted_ids
-        and (zone is None or point_in_zone(zone, *box_contact_point(d["box"])))
+        if d.get("_track_id") in counted_ids and _near_zone(zone, d["box"], target_h)
     ]
 
     # Generate annotated frame with directional tags and track stats
@@ -1216,6 +1265,110 @@ def analyse_directional_video_clip(
             "zone_polygon": [[round(float(x) / target_w, 3), round(float(y) / target_h, 3)] for x, y in zone],
         },
     }
+
+
+# --------------------------------------------------------------------------------------
+# Result cache: the same video analysed again with the same settings is answered instantly
+# --------------------------------------------------------------------------------------
+_RESULT_CACHE_ON = os.environ.get('URBANFLOW_RESULT_CACHE', '1') != '0'
+_RESULT_CACHE_VERSION = 'v2'
+_RESULT_CACHE_MAX_FILES = 400
+
+
+def _result_cache_dir() -> Path:
+    return Path(os.environ.get('URBANFLOW_RESULT_CACHE_DIR', str(Path(__file__).resolve().parent.parent / '.analysis_cache')))
+
+
+def _file_stamp(p: Optional[Path]) -> str:
+    try:
+        st = Path(p).stat()
+        return f"{Path(p).name}:{st.st_size}:{st.st_mtime_ns}"
+    except Exception:
+        return "none"
+
+
+def _resolved_model_stamp() -> str:
+    try:
+        try:
+            from services.detection import _available_model_path
+        except ImportError:
+            from backend.services.detection import _available_model_path
+        return _file_stamp(_available_model_path())
+    except Exception:
+        env_p = os.environ.get('YOLO_MODEL_PATH', '')
+        return _file_stamp(Path(env_p)) if env_p else 'default-model'
+
+
+def _result_cache_key(video_path: Path, norm_dir: str, sample_fps: float, max_inference_dim: int, batch_size) -> str:
+    import hashlib
+    parts = [
+        _RESULT_CACHE_VERSION, _file_stamp(video_path), norm_dir, f"{max(float(sample_fps), _MIN_SAMPLE_FPS):.3f}",
+        str(max_inference_dim), str(batch_size), _file_stamp(_geometry_config_path()), _resolved_model_stamp(),
+        str(VIDEO_INFERENCE_IMGSZ), str(_DEEP_MARGIN), str(_RATIO0), str(_DISTK), str(_ONE_SIGHTING_OK), str(_MIN_ZONE_HITS),
+        str(_ONE_SIGHTING_CONF), str(_ONE_SIGHTING_ANYWHERE), str(_DETECT_CONF), str(_MIN_BOX_BASE), str(_MIN_BOX_FLOOR), str(_EDGE_ASPECT),
+    ]
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:40]
+
+
+def analyse_directional_video_clip(
+    video_path: Path,
+    direction: str,
+    output_dir: Path,
+    sample_fps: float = DEFAULT_SAMPLE_FPS,
+    cancellation_check: Optional[Callable[[], bool]] = None,
+    max_inference_dim: int = MAX_INFERENCE_DIMENSION,
+    batch_size: Optional[int] = None,
+    geometry: Optional[CameraGeometry] = None,
+) -> dict:
+    """Analyse one approach video. Identical results for the same video + settings are served from a small
+    on-disk cache (set URBANFLOW_RESULT_CACHE=0 to turn this off)."""
+    use_cache = _RESULT_CACHE_ON and geometry is None
+    key = None
+    if use_cache:
+        try:
+            norm_dir = direction.capitalize()
+            key = _result_cache_key(Path(video_path), norm_dir, sample_fps, max_inference_dim, batch_size)
+            cdir = _result_cache_dir()
+            cfile = cdir / f"{key}.json"
+            if cfile.is_file():
+                result = json.loads(cfile.read_text(encoding='utf-8'))
+                jpg = cdir / f"{key}.jpg"
+                dest = Path(output_dir) / result["annotated_filename"]
+                if jpg.is_file():
+                    Path(output_dir).mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(jpg, dest)
+                    os.utime(cfile, None)
+                    LOGGER.info("Result cache hit for %s (%s)", norm_dir, Path(video_path).name)
+                    return result
+        except Exception as exc:  # a broken cache entry must never break an analysis
+            LOGGER.warning("Result cache read skipped: %s", exc)
+            key = None if key is None else key
+    result = _analyse_directional_video_clip_impl(
+        video_path, direction, output_dir, sample_fps, cancellation_check, max_inference_dim, batch_size, geometry
+    )
+    if use_cache and key:
+        try:
+            cdir = _result_cache_dir()
+            cdir.mkdir(parents=True, exist_ok=True)
+            src = Path(output_dir) / result["annotated_filename"]
+            if src.is_file():
+                shutil.copyfile(src, cdir / f"{key}.jpg")
+                tmp = cdir / f"{key}.json.tmp"
+                tmp.write_text(json.dumps(result), encoding='utf-8')
+                os.replace(tmp, cdir / f"{key}.json")
+                files = sorted(cdir.glob('*.json'), key=lambda f: f.stat().st_mtime)
+                for old in files[:-_RESULT_CACHE_MAX_FILES]:
+                    old.unlink(missing_ok=True); (cdir / (old.stem + '.jpg')).unlink(missing_ok=True)
+        except Exception as exc:
+            LOGGER.warning("Result cache write skipped: %s", exc)
+    return result
+
+
+def _near_zone(zone: Optional[np.ndarray], box: list, frame_h: float) -> bool:
+    """Preview filter: the vehicle touches the road inside the counting zone, or just in front of the
+    zebra crossing (a long bus stopped on the crossing has its rear wheels behind the zone edge)."""
+    x, y = box_contact_point(box)
+    return point_in_zone(zone, x, y) or point_in_zone(zone, x, y + 0.09 * float(frame_h))
 
 
 def _write_video_annotated_frame(

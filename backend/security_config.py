@@ -121,6 +121,7 @@ MAX_REPORTS_COUNT = 500
 
 # Verified SHA-256 Hashes for Supported YOLO Models
 KNOWN_MODEL_HASHES = {
+    "urbanflow_vit_sim.pt": "7a2392c97539e00037798768ac8c6e5d77402e75842d5f3e78cbf5f8c56bd894",
     "yolov8n.pt": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36",
     "yolov8s.pt": "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a",
     "yolov8m.pt": "5d4a90cdc7a21786cc59cd19778e9eafff836df9e2da32524737c7ee6efe4fe5",

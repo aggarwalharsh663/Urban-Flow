@@ -53,13 +53,19 @@ function isH3SwallowedErrorBody(body: string): boolean {
   }
 }
 
+const IS_DEV = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
   "Content-Security-Policy":
-    "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' http://127.0.0.1:8000;",
+    `default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; ` +
+    `script-src 'self'${IS_DEV ? " 'unsafe-inline'" : ""}; ` +
+    `style-src 'self' 'unsafe-inline'; font-src 'self' data:; ` +
+    `frame-src 'self' http://127.0.0.1:8765; ` +
+    `connect-src 'self' http://127.0.0.1:8000;`,
 };
 
 function withSecurityHeaders(response: Response): Response {

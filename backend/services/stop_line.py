@@ -179,14 +179,19 @@ def zone_from_stop_line(
     height: int,
     x_min: float = 0.0,
     x_max: Optional[float] = None,
+    x_min_top: Optional[float] = None,
+    x_max_top: Optional[float] = None,
 ) -> np.ndarray:
     """Everything below (nearer the camera than) the stop line within [x_min, x_max]."""
     tol = STOP_LINE_TOLERANCE * height
     left_x = float(np.clip(x_min, 0, max(0, width - 1)))
     right_x = float(np.clip(width if x_max is None else x_max, left_x + 1, width))
-    y_left = float(np.clip(slope * left_x + intercept - tol, 0, height - 2))
-    y_right = float(np.clip(slope * right_x + intercept - tol, 0, height - 2))
-    return np.array([[left_x, y_left], [right_x, y_right], [right_x, height], [left_x, height]], dtype=np.float32)
+    # A road divider usually looks slanted, so its x at the stop line can differ from its x at the bottom
+    top_left = left_x if x_min_top is None else float(np.clip(x_min_top, 0, max(0, width - 1)))
+    top_right = right_x if x_max_top is None else float(np.clip(x_max_top, top_left + 1, width))
+    y_left = float(np.clip(slope * top_left + intercept - tol, 0, height - 2))
+    y_right = float(np.clip(slope * top_right + intercept - tol, 0, height - 2))
+    return np.array([[top_left, y_left], [top_right, y_right], [right_x, height], [left_x, height]], dtype=np.float32)
 
 
 def zone_from_fractions(points: Sequence[Sequence[float]], width: int, height: int) -> np.ndarray:
@@ -216,19 +221,51 @@ def _approach_x_bounds(geometry, width: int) -> tuple[float, float]:
     return 0.0, median_px
 
 
+def _divider_top_bounds(geometry, width: int) -> dict:
+    """Divider position where it meets the stop line (median_x_top), if configured."""
+    top = getattr(geometry, "median_x_top", None)
+    if top is None or not getattr(geometry, "filters_enabled", True):
+        return {}
+    top_px = float(np.clip(float(top), 0.1, 0.9)) * width
+    side = str(getattr(geometry, "approach_side", "left")).strip().lower()
+    return {"x_min_top": top_px} if side == "right" else {"x_max_top": top_px}
+
+
+def side_divider(geometry, zone: np.ndarray, source: str) -> Optional[tuple]:
+    """(top point, bottom point, side) of the zone edge along the road divider, or None."""
+    if source == "configured" or not getattr(geometry, "filters_enabled", True):
+        return None
+    side = str(getattr(geometry, "approach_side", "left")).strip().lower()
+    top, bottom = (zone[0], zone[3]) if side == "right" else (zone[1], zone[2])
+    return (float(top[0]), float(top[1])), (float(bottom[0]), float(bottom[1])), side
+
+
+def on_other_side(divider: Optional[tuple], x: float, y: float, margin: float) -> bool:
+    """True for a road point behind the stop line but across the divider."""
+    if divider is None:
+        return False
+    (x_top, y_top), (x_bottom, y_bottom), side = divider
+    if y < y_top:  # past the stop line: turning vehicles may legitimately cross this line
+        return False
+    t = min(1.0, (y - y_top) / max(1.0, y_bottom - y_top))
+    edge = x_top + t * (x_bottom - x_top)
+    return x < edge - margin if side == "right" else x > edge + margin
+
+
 def resolve_counting_zone(geometry, frames: Sequence[np.ndarray], width: int, height: int) -> tuple[np.ndarray, str]:
     """Return (zone polygon in pixels, source) where source is configured / auto-zebra / fallback."""
     configured = getattr(geometry, "approach_zone", None)
     if configured and len(configured) >= 3:
         return zone_from_fractions(configured, width, height), "configured"
     x_min, x_max = _approach_x_bounds(geometry, width)
+    top_bounds = _divider_top_bounds(geometry, width)
     if getattr(geometry, "auto_detect_stop_line", True):
         found = detect_stop_line(frames)
         if found is not None:
             slope, intercept = found["bottom"]
-            return zone_from_stop_line(slope, intercept, width, height, x_min=x_min, x_max=x_max), "auto-zebra"
+            return zone_from_stop_line(slope, intercept, width, height, x_min=x_min, x_max=x_max, **top_bounds), "auto-zebra"
     y = float(getattr(geometry, "stop_line_y", 0.45)) * height
-    return zone_from_stop_line(0.0, y, width, height, x_min=x_min, x_max=x_max), "fallback"
+    return zone_from_stop_line(0.0, y, width, height, x_min=x_min, x_max=x_max, **top_bounds), "fallback"
 
 
 def draw_counting_zone(img: np.ndarray, zone: np.ndarray, source: str) -> None:

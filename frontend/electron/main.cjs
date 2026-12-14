@@ -157,6 +157,7 @@ const CSP_HEADER = (
   "media-src 'self' app: blob:; " +
   "font-src 'self' app: data: https://fonts.gstatic.com; " +
   "connect-src 'self' app: http://127.0.0.1:8000; " +
+  "frame-src 'self' http://127.0.0.1:8765; " +
   "frame-ancestors 'none';"
 );
 
