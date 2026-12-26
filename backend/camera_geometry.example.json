@@ -1,0 +1,8 @@
+{
+  "_comment": "Copy to camera_geometry.json to set the counting zone for each approach camera. approach_zone: polygon of [x, y] fractions of frame width/height covering only that approach's lanes behind the zebra crossing (stop line). Without approach_zone the zebra crossing is detected automatically; if none is found, everything below stop_line_y (fraction of height) is counted.",
+  "default": {"auto_detect_stop_line": true, "stop_line_y": 0.45},
+  "North": {"approach_zone": [[0.0, 0.65], [0.25, 0.46], [0.80, 0.56], [0.78, 1.0], [0.0, 1.0]]},
+  "South": {},
+  "East": {},
+  "West": {"auto_detect_stop_line": false, "stop_line_y": 0.55}
+}

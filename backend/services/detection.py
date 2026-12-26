@@ -1,0 +1,815 @@
+# Urban Flow - Adaptive Traffic Signal System
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+#
+# Original Author & Sole Intellectual Property Owner: Urban Flow
+# Any additions, modifications, or contributed files to this project automatically
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+
+from __future__ import annotations
+
+import importlib.util
+import logging
+import math
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+
+try:
+    from security_config import (
+        MAX_IMAGE_WIDTH,
+        MAX_IMAGE_HEIGHT,
+        MAX_IMAGE_PIXELS,
+        OperationCancelledError,
+        verify_model_integrity,
+    )
+except ImportError:
+    from backend.security_config import (
+        MAX_IMAGE_WIDTH,
+        MAX_IMAGE_HEIGHT,
+        MAX_IMAGE_PIXELS,
+        OperationCancelledError,
+        verify_model_integrity,
+    )
+
+logger = logging.getLogger("urban_flow.detection")
+
+# Real cameras and photos: the standard models. They find more on real photos than the simulation models.
+MODEL_FILES = (
+    "yolov8s.pt",
+    "yolov8n.pt",
+    "yolov8m.pt",
+    "urbanflow_vit_sim.pt",
+)
+# Trained on the VIT simulation in dry, night, rain and fog. run_vit_demo.py selects it through YOLO_MODEL_PATH.
+VIT_MODEL_FILE = "urbanflow_vit_weather.pt"
+# Settings with the smallest counting error on 256 simulation pictures kept out of training.
+VIT_CONFIDENCE = 0.15
+VIT_MAX_OVERLAP = 0.55
+VIT_MAX_ENCLOSED = 0.90
+VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck"}
+# COCO class IDs: 0: person, 2: car, 3: motorcycle, 5: bus, 7: truck, 67: cell phone
+DETECTION_CLASS_IDS = [0, 2, 3, 5, 7, 67]
+DIRECTIONS = ("North", "South", "East", "West")
+
+# Direction colors in BGR format matching the frontend UI theme
+DIRECTION_COLORS_BGR = {
+    "North": (246, 130, 59),   # Blue (#3b82f6)
+    "South": (247, 85, 168),   # Purple (#a855f7)
+    "East": (11, 158, 245),    # Amber (#f59e0b)
+    "West": (94, 197, 34),     # Green (#22c55e)
+}
+
+_model = None
+_model_lock = threading.RLock()
+_inference_lock = threading.RLock()
+_model_warmed_up = False
+_warmup_thread: threading.Thread | None = None
+
+_pytorch_configured = False
+_pytorch_config_lock = threading.Lock()
+_configured_threads: dict[str, int] = {"intra_op": 0, "inter_op": 0}
+
+
+def get_pytorch_thread_config() -> dict[str, int]:
+    """Return the current PyTorch intra-op and inter-op thread counts."""
+    try:
+        import torch
+        return {
+            "intra_op": torch.get_num_threads(),
+            "inter_op": torch.get_num_interop_threads(),
+        }
+    except Exception:
+        return dict(_configured_threads)
+
+
+def compute_optimal_pytorch_threads(
+    cpu_cores: int | None = None,
+) -> tuple[int, int]:
+    """
+    Calculate optimal intra-op and inter-op thread counts for CPU-based PyTorch inference.
+
+    Prevents CPU oversubscription and thread contention when concurrent video
+    decoding workers (OpenCV) and Electron UI processes are active.
+
+    Rules:
+    - Checks environment variables URBANFLOW_TORCH_THREADS and TORCH_NUM_THREADS
+    - Checks URBANFLOW_TORCH_INTEROP_THREADS
+    - Adaptive defaults based on hardware topology:
+      * <= 2 cores: 1 intra-op, 1 inter-op
+      * <= 4 cores: 2 intra-op, 1 inter-op (reserves 2 cores for video decode/IPC/UI)
+      * <= 8 cores: 4 intra-op, 2 inter-op (reserves 4 cores for up to 4 parallel approaches)
+      * > 8 cores: min(8, max(4, cpu_cores // 2)) intra-op, min(4, max(1, cpu_cores // 4)) inter-op
+    """
+    if cpu_cores is None:
+        cpu_cores = os.cpu_count() or 4
+    cpu_cores = max(1, cpu_cores)
+
+    env_threads = os.getenv("URBANFLOW_TORCH_THREADS") or os.getenv("TORCH_NUM_THREADS")
+    env_interop = os.getenv("URBANFLOW_TORCH_INTEROP_THREADS")
+
+    if env_threads:
+        try:
+            intra_op = max(1, min(cpu_cores, int(env_threads.strip())))
+        except ValueError:
+            intra_op = 2
+    else:
+        if cpu_cores <= 2:
+            intra_op = 1
+        elif cpu_cores <= 4:
+            intra_op = 2
+        elif cpu_cores <= 8:
+            intra_op = 4
+        elif cpu_cores < 16:
+            intra_op = min(8, max(4, cpu_cores // 2))
+        else:
+            intra_op = min(16, max(8, cpu_cores - 4))
+
+    if env_interop:
+        try:
+            inter_op = max(1, min(cpu_cores, int(env_interop.strip())))
+        except ValueError:
+            inter_op = 1
+    else:
+        if cpu_cores <= 4:
+            inter_op = 1
+        elif cpu_cores <= 8:
+            inter_op = 2
+        else:
+            inter_op = min(4, max(1, cpu_cores // 4))
+
+    return intra_op, inter_op
+
+
+def configure_pytorch_threads(
+    num_threads: int | None = None,
+    num_interop_threads: int | None = None,
+    force: bool = False,
+) -> dict[str, int]:
+    """
+    Centralized, hardware-adaptive PyTorch intra-op and inter-op thread configuration (Issue #5).
+
+    Configures PyTorch CPU thread pools once at startup or model initialization to
+    prevent thread oversubscription, CPU thrashing, and configuration races across
+    concurrent multi-approach video analysis workers.
+    """
+    global _pytorch_configured, _configured_threads
+
+    with _pytorch_config_lock:
+        if _pytorch_configured and not force:
+            return dict(_configured_threads)
+
+        default_intra, default_inter = compute_optimal_pytorch_threads()
+        target_intra = num_threads if num_threads is not None else default_intra
+        target_inter = num_interop_threads if num_interop_threads is not None else default_inter
+
+        try:
+            import torch
+
+            # 1. Configure inter-op parallelism (safe only before parallel work begins or set_num_interop_threads called)
+            try:
+                torch.set_num_interop_threads(target_inter)
+            except RuntimeError as exc:
+                # Occurs if PyTorch has already started parallel workloads in this process
+                logger.debug("PyTorch inter-op threads could not be modified: %s", exc)
+            except Exception as exc:
+                logger.debug("Unexpected error setting inter-op threads: %s", exc)
+
+            # 2. Configure intra-op parallelism
+            try:
+                torch.set_num_threads(target_intra)
+            except Exception as exc:
+                logger.warning("Failed setting PyTorch intra-op threads to %d: %s", target_intra, exc)
+
+            _configured_threads = {
+                "intra_op": torch.get_num_threads(),
+                "inter_op": torch.get_num_interop_threads(),
+            }
+        except ImportError:
+            _configured_threads = {
+                "intra_op": target_intra,
+                "inter_op": target_inter,
+            }
+        except Exception as exc:
+            logger.warning("Error configuring PyTorch threading: %s", exc)
+            _configured_threads = {
+                "intra_op": target_intra,
+                "inter_op": target_inter,
+            }
+
+        _pytorch_configured = True
+        logger.info(
+            "PyTorch thread pool configured: intra-op=%d, inter-op=%d (CPU cores=%d)",
+            _configured_threads.get("intra_op", 0),
+            _configured_threads.get("inter_op", 0),
+            os.cpu_count() or 4,
+        )
+        return dict(_configured_threads)
+
+
+def reset_pytorch_thread_config_state_for_testing():
+    """Reset the thread configuration guard flag (for automated testing only)."""
+    global _pytorch_configured, _configured_threads
+    with _pytorch_config_lock:
+        _pytorch_configured = False
+        _configured_threads = {"intra_op": 0, "inter_op": 0}
+
+
+def get_inference_lock() -> threading.RLock:
+    """
+    Return the global model inference lock.
+    Serializes forward-pass execution across concurrent threads to prevent
+    YOLO predictor state corruption (Issue #2).
+    """
+    return _inference_lock
+
+
+class ThreadSafeYOLO:
+    """
+    Thread-safe synchronization wrapper around an Ultralytics YOLO model instance.
+    Guarantees serialized access to model.predict() and model.__call__() across
+    concurrent multi-video analysis threads, preventing internal state collisions
+    in YOLO's BasePredictor while allowing safe preprocessing/postprocessing outside the lock.
+    """
+
+    def __init__(self, raw_model, lock: threading.RLock | None = None):
+        self._raw_model = raw_model
+        self._lock = lock if lock is not None else _inference_lock
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    def predict(self, *args, **kwargs):
+        with self._lock:
+            return self._raw_model.predict(*args, **kwargs)
+
+    def __call__(self, *args, **kwargs):
+        with self._lock:
+            return self._raw_model(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._raw_model, name)
+
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when locally stored YOLO weights are not available."""
+
+
+def set_inference_priority():
+    """
+    Lower CPU process priority during computer vision inference (SEC-RES-03)
+    so UI and system stay responsive.
+    """
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            # BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+            ctypes.windll.kernel32.SetPriorityClass(
+                ctypes.windll.kernel32.GetCurrentProcess(), 0x00004000
+            )
+        except Exception:
+            pass
+
+
+def _available_model_path() -> Path | None:
+    custom_path_env = os.getenv("YOLO_MODEL_PATH", "").strip()
+    if custom_path_env:
+        custom_path = Path(custom_path_env).resolve()
+        if custom_path.is_file():
+            return custom_path
+    backend_dir = Path(__file__).resolve().parents[1]
+    return next(
+        (backend_dir / filename for filename in MODEL_FILES if (backend_dir / filename).is_file()),
+        None,
+    )
+
+
+def get_detection_status() -> dict:
+    missing_dependencies = [
+        package
+        for package in ("cv2", "ultralytics")
+        if importlib.util.find_spec(package) is None
+    ]
+    model_path = _available_model_path()
+    return {
+        "computer_vision_ready": not missing_dependencies,
+        "missing_dependencies": missing_dependencies,
+        "model_available": model_path is not None,
+        "model_name": model_path.name if model_path else None,
+        "pytorch_threads": get_pytorch_thread_config(),
+    }
+
+
+def _get_model():
+    global _model
+    with _model_lock:
+        if _model is not None:
+            if not isinstance(_model, ThreadSafeYOLO):
+                _model = ThreadSafeYOLO(_model, _inference_lock)
+            return _model
+        status = get_detection_status()
+        if status["missing_dependencies"]:
+            missing = ", ".join(status["missing_dependencies"])
+            raise ModelUnavailableError(
+                f"Image/video analysis needs missing Python packages: {missing}. "
+                "Run backend\\setup.ps1, then restart the backend."
+            )
+        model_path = _available_model_path()
+        if model_path is None:
+            raise ModelUnavailableError(
+                "Local YOLO weights were not found. "
+                "Download yolov8m.pt, yolov8s.pt, or yolov8n.pt and place it in the backend folder; follow README.md."
+            )
+        if not verify_model_integrity(model_path):
+            raise ModelUnavailableError(
+                f"Model integrity verification failed for '{model_path.name}'. "
+                "Untrusted or corrupt weights file detected. Standard models must match pinned hashes, "
+                "and custom models require CUSTOM_TRUSTED_MODEL_SHA256 or ALLOW_CUSTOM_UNPINNED_MODELS=true."
+            )
+        configure_pytorch_threads()
+        set_inference_priority()
+        from ultralytics import YOLO
+
+        raw_model = YOLO(str(model_path))
+        _model = ThreadSafeYOLO(raw_model, _inference_lock)
+        return _model
+
+
+def is_model_warmed_up() -> bool:
+    """Returns True if the detection model has completed its warm-up pass."""
+    return _model_warmed_up
+
+
+def _do_warmup() -> bool:
+    """
+    Internal worker that loads YOLO weights and runs a preheating forward pass.
+    Pre-compiles PyTorch C++ kernels and initialises OpenMP thread pools.
+    """
+    global _model_warmed_up
+    if _model_warmed_up:
+        return True
+    try:
+        with _model_lock:
+            if _model_warmed_up:
+                return True
+            model = _get_model()
+            set_inference_priority()
+            # Pre-compile PyTorch and OpenMP SIMD batch inference kernels
+            dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+            model.predict(
+                [dummy] * 4,
+                verbose=False,
+                classes=DETECTION_CLASS_IDS,
+                conf=0.25,
+                imgsz=640,
+                batch=4,
+            )
+            _model_warmed_up = True
+            logger.info("YOLO model background warmup complete.")
+            return True
+    except Exception as exc:
+        logger.warning("Background YOLO model warmup encountered an issue: %s", exc)
+        return False
+
+
+def warmup_model(async_mode: bool = True) -> bool:
+    """
+    Preloads and warms up the YOLO detection model in the background.
+    Eliminates first-photograph cold-start latency (~4.5s -> ~0.4s).
+    """
+    global _warmup_thread
+    if _model_warmed_up:
+        return True
+
+    status = get_detection_status()
+    if status["missing_dependencies"] or not status["model_available"]:
+        return False
+
+    if not async_mode:
+        return _do_warmup()
+
+    with _model_lock:
+        if _model_warmed_up:
+            return True
+        if _warmup_thread is None or not _warmup_thread.is_alive():
+            _warmup_thread = threading.Thread(
+                target=_do_warmup,
+                name="yolo-model-warmup",
+                daemon=True,
+            )
+            _warmup_thread.start()
+    return True
+
+
+def _is_quad_cctv_grid(frame: np.ndarray) -> bool:
+    """Detects whether an image is a 4-camera CCTV split screen (2x2 grid)."""
+    h, w = frame.shape[:2]
+    if h < 200 or w < 200:
+        return False
+    mid_x, mid_y = w // 2, h // 2
+    var_x = min(float(np.var(frame[:, mid_x + d])) for d in range(-4, 5))
+    var_y = min(float(np.var(frame[mid_y + d, :])) for d in range(-4, 5))
+    return var_x < 60.0 and var_y < 60.0
+
+
+def _intersection_over_union(first: list[int], second: list[int]) -> float:
+    left = max(first[0], second[0])
+    top = max(first[1], second[1])
+    right = min(first[2], second[2])
+    bottom = min(first[3], second[3])
+    intersection = max(0, right - left) * max(0, bottom - top)
+    if not intersection:
+        return 0.0
+    first_area = (first[2] - first[0]) * (first[3] - first[1])
+    second_area = (second[2] - second[0]) * (second[3] - second[1])
+    union = first_area + second_area - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def _uses_vit_model() -> bool:
+    path = _available_model_path()
+    return path is not None and path.name == VIT_MODEL_FILE
+
+
+def _is_duplicate_or_enclosed(
+    first: list[int], second: list[int], max_overlap: float = 0.40, max_enclosed: float = 0.65
+) -> bool:
+    """Checks whether two bounding boxes refer to the same physical vehicle."""
+    if _intersection_over_union(first, second) > max_overlap:
+        return True
+
+    left = max(first[0], second[0])
+    top = max(first[1], second[1])
+    right = min(first[2], second[2])
+    bottom = min(first[3], second[3])
+    intersection = max(0, right - left) * max(0, bottom - top)
+    if intersection == 0:
+        return False
+
+    first_area = (first[2] - first[0]) * (first[3] - first[1])
+    second_area = (second[2] - second[0]) * (second[3] - second[1])
+    smaller_area = min(first_area, second_area)
+    return smaller_area > 0 and (intersection / smaller_area) > max_enclosed
+
+
+def assign_direction(box: list[int], width: int, height: int, is_quad: bool = False, is_perspective: bool = False) -> str:
+    """Assign approach direction for 4-camera CCTV layouts, perspective intersections, and aerial views."""
+    cx = (box[0] + box[2]) / 2.0
+    cy = (box[1] + box[3]) / 2.0
+
+    if is_quad:
+        # Standard CCTV 4-camera layout:
+        # Top-Left: North, Top-Right: East, Bottom-Left: South, Bottom-Right: West
+        if cy < height / 2.0:
+            return "North" if cx < width / 2.0 else "East"
+        else:
+            return "South" if cx < width / 2.0 else "West"
+
+    if is_perspective:
+        # Perspective angled intersection: approach corridors match quadrants around the center junction
+        # Top-Right: North, Top-Left: West, Bottom-Left: South, Bottom-Right: East
+        cx0, cy0 = 0.47 * width, 0.52 * height
+        dx = cx - cx0
+        dy = cy - cy0
+        if dy < 0:
+            return "North" if dx > 0 else "West"
+        else:
+            return "East" if dx > 0 else "South"
+
+    # Single aerial cross-intersection layout:
+    dx = (cx - width / 2.0) / width
+    dy = (cy - height / 2.0) / height
+    if abs(dy) >= abs(dx):
+        return "North" if dy < 0 else "South"
+    else:
+        return "East" if dx > 0 else "West"
+
+
+def _write_annotated_frame(frame, detections: list[dict], output_path: Path) -> None:
+    """Draw bounding boxes with directional color tags on frame and write to output_path."""
+    annotated = frame.copy()
+    for det in detections:
+        x1, y1, x2, y2 = det["box"]
+        direction = det["direction"]
+        color = DIRECTION_COLORS_BGR.get(direction, (40, 210, 160))
+
+        # Main bounding box
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+
+        # Label tag badge
+        label = f"{det['class']} {det['confidence']:.0%} [{direction}]"
+        (label_w, label_h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        tag_y1 = max(0, y1 - label_h - 6) if y1 - label_h - 6 >= 0 else y1
+        tag_y2 = tag_y1 + label_h + 6
+        tag_x2 = min(frame.shape[1], x1 + label_w + 8)
+
+        cv2.rectangle(annotated, (x1, tag_y1), (tag_x2, tag_y2), color, -1)
+        cv2.putText(
+            annotated,
+            label,
+            (x1 + 4, tag_y2 - baseline - 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(output_path), annotated):
+        raise RuntimeError("Could not save the annotated frame.")
+
+
+def _detect_candidates(
+    frame: np.ndarray,
+    model=None,
+    cancellation_check: Optional[Callable[[], bool]] = None,
+    imgsz: int = 1280,
+) -> tuple[list[dict], int, bool]:
+    """
+    Run YOLO on one frame and apply the junction-layout filters.
+
+    Returns (accepted_detections, pedestrians_seen, is_quad_grid). Shared by
+    still-image analysis and by every sampled frame of single-video analysis so
+    both paths count vehicles with exactly the same rules.
+    """
+    if cancellation_check and cancellation_check():
+        raise OperationCancelledError("Detection was cancelled before inference.")
+
+    height, width = frame.shape[:2]
+    if model is None:
+        model = _get_model()
+    is_grid = _is_quad_cctv_grid(frame)
+    vit_model = _uses_vit_model()
+    candidates = []
+    total_pedestrians = 0
+
+    if cancellation_check and cancellation_check():
+        raise OperationCancelledError("Detection was cancelled before model predict.")
+
+    if is_grid:
+        # 4-camera CCTV layout:
+        # Full-frame inference with road ROI perspective filtering
+        with get_inference_lock():
+            if cancellation_check and cancellation_check():
+                raise OperationCancelledError("Detection was cancelled while acquiring inference lock.")
+            full_res = model.predict(
+                frame,
+                verbose=False,
+                classes=DETECTION_CLASS_IDS,
+                conf=VIT_CONFIDENCE if vit_model else 0.08,
+                imgsz=imgsz,
+            )[0]
+
+        if cancellation_check and cancellation_check():
+            raise OperationCancelledError("Detection was cancelled after YOLO inference.")
+
+        people = []
+        for b in full_res.boxes:
+            if int(b.cls[0].item()) == 0:
+                people.append([int(v) for v in b.xyxy[0].tolist()])
+        total_pedestrians = len(people)
+
+        qw, qh = width / 2.0, height / 2.0
+        for b in full_res.boxes:
+            cls_id = int(b.cls[0].item())
+            label = full_res.names[cls_id]
+            conf = float(b.conf[0].item())
+
+            # Never count pedestrians as vehicles
+            if cls_id == 0:
+                continue
+
+            if label not in VEHICLE_CLASSES:
+                continue
+
+            coords = [int(v) for v in b.xyxy[0].tolist()]
+            bw, bh = coords[2] - coords[0], coords[3] - coords[1]
+            cx, cy = (coords[0] + coords[2]) / 2.0, (coords[1] + coords[3]) / 2.0
+
+            # Local quadrant coordinates
+            qx = cx if cx < qw else cx - qw
+            qy = cy if cy < qh else cy - qh
+            rel_x = qx / qw
+            rel_y = qy / qh
+
+            # Filter distant background / other road across intersection (rel_y < 0.38 or tiny box)
+            # Allows capturing the full depth of queued traffic waiting at the intersection
+            # while suppressing distant vehicles/pedestrians across the junction
+            if rel_y < 0.38 or bh < 28 or bw < 32 or (bw * bh) < 1100:
+                continue
+
+            # Filter parked vehicles / sidewalks outside active road perspective trapezoid
+            # Bounded to the roadway curb lines (rx: ~0.15 to ~0.83) to exclude sidewalk pedestrians
+            # while accommodating curbside lanes and auto-rickshaws
+            road_left = max(0.12, 0.20 - (rel_y - 0.50) * 0.25)
+            road_right = min(0.83, 0.77 + (rel_y - 0.50) * 0.20)
+            if rel_x < road_left or rel_x > road_right:
+                continue
+
+            # Suppress walking pedestrians misidentified as motorcycles/cars
+            if any(_intersection_over_union(coords, p) > 0.40 for p in people):
+                continue
+
+            direction = assign_direction(coords, width, height, is_quad=True)
+
+            candidates.append({
+                "class": label,
+                "direction": direction,
+                "confidence": round(conf, 4),
+                "box": coords,
+            })
+
+    else:
+        # Single aerial intersection view:
+        # High resolution multi-scale inference with sensitive detection for dark / small vehicles
+        if cancellation_check and cancellation_check():
+            raise OperationCancelledError("Detection was cancelled before aerial inference.")
+
+        with get_inference_lock():
+            if cancellation_check and cancellation_check():
+                raise OperationCancelledError("Detection was cancelled while acquiring inference lock.")
+            full_res = model.predict(
+                frame,
+                verbose=False,
+                classes=DETECTION_CLASS_IDS,
+                conf=VIT_CONFIDENCE if vit_model else 0.10,
+                imgsz=imgsz,
+            )[0]
+
+        if cancellation_check and cancellation_check():
+            raise OperationCancelledError("Detection was cancelled after YOLO aerial inference.")
+
+        for b in full_res.boxes:
+            cls_id = int(b.cls[0].item())
+            raw_label = full_res.names[cls_id]
+            conf = float(b.conf[0].item())
+
+            if cls_id == 0:
+                total_pedestrians += 1
+                continue
+
+            # In overhead aerial views, rectangular cars are often classified as cell phone by COCO models
+            if cls_id == 67:
+                label = "car"
+            elif raw_label in VEHICLE_CLASSES:
+                label = raw_label
+            else:
+                continue
+
+            coords = [int(v) for v in b.xyxy[0].tolist()]
+            bw, bh = coords[2] - coords[0], coords[3] - coords[1]
+            if bw < 14 or bh < 14 or (bw * bh) < 220:
+                continue
+
+            # In wide-angle perspective intersection views (e.g. 16:9 tilted perspective cameras),
+            # filter out non-road areas: rooftop AC outdoor units and off-street parking stalls.
+            # Direct orthogonal overhead intersection views (square 1:1 aspect ratio) remain completely untouched.
+            is_perspective = (width / height) > 1.35
+            if vit_model:
+                # Junction cameras: the position rules below were made for one overhead photo and
+                # would drop real vehicles here. Only skip vehicles too small to count reliably.
+                if bh < height / 36:
+                    continue
+            elif is_perspective:
+                if (bw / width) < 0.022 or (bh / height) < 0.035:
+                    continue
+
+                cx = (coords[0] + coords[2]) / 2.0
+                cy = (coords[1] + coords[3]) / 2.0
+                nx = cx / width
+                ny = cy / height
+
+                # 1. Rooftop / AC compressor units on building
+                if nx < 0.08 and ny < 0.40:
+                    continue
+
+                # 2. Bottom parking stalls (excludes the car parked at bottom)
+                if 0.36 < nx < 0.60 and ny > 0.84:
+                    continue
+
+                # 3. Far right border boundary
+                if nx > 0.96 and ny > 0.30:
+                    continue
+
+            direction = assign_direction(coords, width, height, is_quad=False, is_perspective=is_perspective)
+
+            candidates.append({
+                "class": label,
+                "direction": direction,
+                "confidence": round(conf, 4),
+                "box": coords,
+            })
+
+    if cancellation_check and cancellation_check():
+        raise OperationCancelledError("Detection was cancelled before duplicate suppression.")
+
+    # Class-agnostic duplicate suppression
+    limits = (VIT_MAX_OVERLAP, VIT_MAX_ENCLOSED) if vit_model else (0.40, 0.65)
+    accepted: list[dict] = []
+    for cand in sorted(candidates, key=lambda item: item["confidence"], reverse=True):
+        if any(_is_duplicate_or_enclosed(cand["box"], prev["box"], *limits) for prev in accepted):
+            continue
+        accepted.append(cand)
+
+    return accepted, total_pedestrians, is_grid
+
+
+def _detect(
+    frame: np.ndarray,
+    output_dir: Path,
+    filename: str,
+    cancellation_check: Optional[Callable[[], bool]] = None,
+) -> dict:
+    accepted, total_pedestrians, is_grid = _detect_candidates(
+        frame, cancellation_check=cancellation_check
+    )
+
+    counts = {direction: 0 for direction in DIRECTIONS}
+    for det in accepted:
+        counts[det["direction"]] += 1
+
+    if cancellation_check and cancellation_check():
+        raise OperationCancelledError("Detection was cancelled before writing annotated image.")
+
+    _write_annotated_frame(frame, accepted, output_dir / filename)
+    mode_text = "4-camera CCTV approach analysis" if is_grid else "aerial intersection analysis"
+    ped_text = f" ({total_pedestrians} pedestrians and curbside parked vehicles excluded)" if total_pedestrians else ""
+    return {
+        "counts": counts,
+        "total_count": len(accepted),
+        "detections": accepted,
+        "pedestrians_excluded": total_pedestrians,
+        "analysis_note": (
+            f"Local {_model_label()} detection optimized for {mode_text}{ped_text}."
+        ),
+    }
+
+
+def _model_label() -> str:
+    path = _available_model_path()
+    return Path(path).stem if path else "YOLO"
+
+
+def analyse_image(
+    image_path: Path,
+    output_dir: Path,
+    cancellation_check: Optional[Callable[[], bool]] = None,
+) -> dict:
+    if cancellation_check and cancellation_check():
+        raise OperationCancelledError("Image analysis was cancelled before opening.")
+    _get_model()
+    if cancellation_check and cancellation_check():
+        raise OperationCancelledError("Image analysis was cancelled before reading image.")
+    frame = cv2.imread(str(image_path))
+    if frame is None:
+        raise ValueError("OpenCV could not read this image. Try a valid JPG or PNG file.")
+    if cancellation_check and cancellation_check():
+        raise OperationCancelledError("Image analysis was cancelled after reading image.")
+    h, w = frame.shape[:2]
+    if h > MAX_IMAGE_HEIGHT or w > MAX_IMAGE_WIDTH or (h * w) > MAX_IMAGE_PIXELS:
+        raise ValueError(f"Image dimensions ({w}x{h}) exceed safety limits.")
+    annotated_filename = f"{image_path.stem}-annotated.jpg"
+    result = _detect(frame, output_dir, annotated_filename, cancellation_check=cancellation_check)
+    if cancellation_check and cancellation_check():
+        try:
+            (output_dir / annotated_filename).unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise OperationCancelledError("Image analysis was cancelled before returning result.")
+    return {
+        **result,
+        "annotated_filename": annotated_filename,
+        "analysis_note": (
+            result["analysis_note"]
+            if result["total_count"]
+            else f"{result['analysis_note']} No supported vehicles were detected; try a clearer junction photo with unobstructed vehicles."
+        ),
+    }
+
+
+def analyse_video(
+    video_path: Path,
+    output_dir: Path,
+    cancellation_check: Optional[Callable[[], bool]] = None,
+) -> dict:
+    """
+    Analyse a single junction video across its whole duration.
+
+    Frames are sampled evenly through the clip, every sampled frame goes through
+    the same detection rules as still images, and vehicles are tracked between
+    frames so each physical vehicle is counted once for the approach it entered
+    from. (Previously only the middle frame was analysed.)
+    """
+    if cancellation_check and cancellation_check():
+        raise OperationCancelledError("Video analysis was cancelled before opening.")
+    try:
+        from services.video_tracker import analyse_junction_video
+    except ImportError:
+        from backend.services.video_tracker import analyse_junction_video
+    return analyse_junction_video(video_path, output_dir, cancellation_check=cancellation_check)

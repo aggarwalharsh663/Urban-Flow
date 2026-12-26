@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<routes>
+    <vTypeDistribution id="mix">
+        <vType id="car"       vClass="passenger"  guiShape="passenger/sedan"     length="4.4" maxSpeed="13.9" accel="2.6" decel="4.5" sigma="0.5" probability="0.405" color="0.85,0.85,0.9"/>
+        <vType id="bike"      vClass="motorcycle" guiShape="motorcycle"          length="2.0" width="0.8" maxSpeed="13.9" accel="3.5" decel="6"  sigma="0.6" probability="0.34" color="0.1,0.1,0.1"/>
+        <vType id="auto"      vClass="passenger"  guiShape="passenger/hatchback" length="2.9" width="1.4" maxSpeed="11.1" accel="1.8" decel="4"  sigma="0.6" probability="0.14" color="0.1,0.6,0.2"/>
+        <vType id="eshuttle"  vClass="bus"        guiShape="bus"                 length="6.0" width="1.9" maxSpeed="6.9"  accel="1.2" decel="3.5" sigma="0.3" probability="0.10" color="0.95,0.95,0.95"/>
+        <vType id="ambulance" vClass="emergency"  guiShape="emergency"           length="5.0" maxSpeed="16.7" accel="3"  decel="6"  sigma="0.1" probability="0.015" color="1,1,1"/>
+    </vTypeDistribution>
+    <flow id="f0" type="mix" begin="0" end="3600" from="J329_J330" to="J149_J305" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f1" type="mix" begin="0" end="3600" from="J329_J330" to="J58_J57" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f2" type="mix" begin="0" end="3600" from="J329_J330" to="J86_J87" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f3" type="mix" begin="0" end="3600" from="J329_J330" to="J40_J41" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f4" type="mix" begin="0" end="3600" from="J329_J330" to="J201_J326" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f5" type="mix" begin="0" end="3600" from="J397_J396" to="J169_J226" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f6" type="mix" begin="0" end="3600" from="J397_J396" to="J149_J305" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f7" type="mix" begin="0" end="3600" from="J397_J396" to="J113_J325" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f8" type="mix" begin="0" end="3600" from="J397_J396" to="J229_J230" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f9" type="mix" begin="0" end="3600" from="J397_J396" to="J93_J327" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f10" type="mix" begin="0" end="3600" from="J27_J26" to="J112_J317" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f11" type="mix" begin="0" end="3600" from="J27_J26" to="J66_J70" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f12" type="mix" begin="0" end="3600" from="J27_J26" to="J148_J227" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f13" type="mix" begin="0" end="3600" from="J27_J26" to="J2_J180" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f14" type="mix" begin="0" end="3600" from="J27_J26" to="J23_J22" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f15" type="mix" begin="0" end="3600" from="J96_J73" to="J58_J57" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f16" type="mix" begin="0" end="3600" from="J96_J73" to="J40_J41" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f17" type="mix" begin="0" end="3600" from="J96_J73" to="J152_J153" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f18" type="mix" begin="0" end="3600" from="J96_J73" to="J229_J230" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f19" type="mix" begin="0" end="3600" from="J96_J73" to="J274_J275" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f20" type="mix" begin="0" end="3600" from="J199_J198" to="J116_J117" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f21" type="mix" begin="0" end="3600" from="J199_J198" to="J190_J312" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f22" type="mix" begin="0" end="3600" from="J199_J198" to="J52_J262" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f23" type="mix" begin="0" end="3600" from="J199_J198" to="J93_J327" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f24" type="mix" begin="0" end="3600" from="J199_J198" to="J40_J41" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f25" type="mix" begin="0" end="3600" from="J222_J223" to="J40_J41" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f26" type="mix" begin="0" end="3600" from="J222_J223" to="J23_J22" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f27" type="mix" begin="0" end="3600" from="J222_J223" to="J66_J70" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f28" type="mix" begin="0" end="3600" from="J222_J223" to="J112_J317" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f29" type="mix" begin="0" end="3600" from="J222_J223" to="J30_J239" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f30" type="mix" begin="0" end="3600" from="J24_J25" to="J347_J348" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f31" type="mix" begin="0" end="3600" from="J24_J25" to="J274_J275" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f32" type="mix" begin="0" end="3600" from="J24_J25" to="J40_J41" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f33" type="mix" begin="0" end="3600" from="J24_J25" to="J116_J117" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f34" type="mix" begin="0" end="3600" from="J24_J25" to="J52_J262" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f35" type="mix" begin="0" end="3600" from="J0_J1" to="J149_J305" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f36" type="mix" begin="0" end="3600" from="J0_J1" to="J23_J22" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f37" type="mix" begin="0" end="3600" from="J0_J1" to="J113_J325" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f38" type="mix" begin="0" end="3600" from="J0_J1" to="J0_J1" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f39" type="mix" begin="0" end="3600" from="J0_J1" to="J236_J291" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f40" type="mix" begin="0" end="3600" from="J76_J75" to="J76_J75" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f41" type="mix" begin="0" end="3600" from="J76_J75" to="J107_J108" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f42" type="mix" begin="0" end="3600" from="J76_J75" to="J169_J226" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f43" type="mix" begin="0" end="3600" from="J76_J75" to="J149_J305" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f44" type="mix" begin="0" end="3600" from="J76_J75" to="J52_J262" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f45" type="mix" begin="0" end="3600" from="J132_J133" to="J190_J312" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f46" type="mix" begin="0" end="3600" from="J132_J133" to="J101_J314" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f47" type="mix" begin="0" end="3600" from="J132_J133" to="J347_J348" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f48" type="mix" begin="0" end="3600" from="J132_J133" to="J76_J75" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f49" type="mix" begin="0" end="3600" from="J132_J133" to="J93_J327" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f50" type="mix" begin="0" end="3600" from="J90_J91" to="J112_J317" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f51" type="mix" begin="0" end="3600" from="J90_J91" to="J23_J22" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f52" type="mix" begin="0" end="3600" from="J90_J91" to="J181_J182" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f53" type="mix" begin="0" end="3600" from="J90_J91" to="J107_J108" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f54" type="mix" begin="0" end="3600" from="J90_J91" to="J113_J325" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f55" type="mix" begin="0" end="3600" from="J216_J215" to="J274_J275" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f56" type="mix" begin="0" end="3600" from="J216_J215" to="J30_J239" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f57" type="mix" begin="0" end="3600" from="J216_J215" to="J127_J126" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f58" type="mix" begin="0" end="3600" from="J216_J215" to="J159_J160" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f59" type="mix" begin="0" end="3600" from="J216_J215" to="J93_J327" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f60" type="mix" begin="0" end="3600" from="J321_J320" to="J216_J215" vehsPerHour="45" departLane="best" departSpeed="max"/>
+    <flow id="f61" type="mix" begin="0" end="3600" from="J321_J320" to="J152_J256" vehsPerHour="30" departLane="best" departSpeed="max"/>
+    <flow id="f62" type="mix" begin="0" end="3600" from="J321_J320" to="J112_J292" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f63" type="mix" begin="0" end="3600" from="J321_J320" to="J169_J226" vehsPerHour="20" departLane="best" departSpeed="max"/>
+    <flow id="f64" type="mix" begin="0" end="3600" from="J321_J320" to="J159_J160" vehsPerHour="30" departLane="best" departSpeed="max"/>
+</routes>

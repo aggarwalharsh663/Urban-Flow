@@ -1,0 +1,52 @@
+# Environments & runtimes
+backend/python/
+backend/.venv/
+frontend/node_modules/
+frontend/dist/
+frontend/.output/
+.output/
+
+# Large binaries & model weights
+backend/yolov8m.pt
+backend/yolov8s.pt
+backend/urbanflow_sim_trained.pt
+*.exe
+*.zip
+*.log
+backend/backend.log
+
+# Training artifacts & analysis cache
+backend/.analysis_cache/
+VIT_SimTraining/clips/
+VIT_SimTraining/dataset/
+VIT_SimTraining/runs/
+VIT_SimTraining/eval_out*/
+VIT_SimTraining/data.yaml
+
+# Uploads & reports
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/reports/*
+!backend/reports/.gitkeep
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Security tokens & temporary files
+.urban_flow_token
+backend/.urban_flow_token
+backend/data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.tmp
+*.tmp_*

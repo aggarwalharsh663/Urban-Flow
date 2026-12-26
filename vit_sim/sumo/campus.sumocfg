@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <input>
+        <net-file value="campus.net.xml"/>
+        <route-files value="campus.rou.xml"/>
+        <additional-files value="campus.poly.xml"/>
+    </input>
+    <time>
+        <begin value="0"/>
+        <end value="3600"/>
+        <step-length value="0.5"/>
+    </time>
+    <processing>
+        <lefthand value="true"/>
+        <time-to-teleport value="120"/>
+        <ignore-route-errors value="true"/>
+    </processing>
+    <gui_only>
+        <gui-settings-file value="campus.view.xml"/>
+    </gui_only>
+</configuration>

@@ -1,0 +1,3 @@
+Counting test on held-out simulation junctions (pass = visible <= count <= present)
+stock : 9/32 pass, 19/32 within 1 vehicle, over-counted 0, under-counted 23, total counted 122 vs 174-186 real
+new   : 21/32 pass, 30/32 within 1 vehicle, over-counted 2, under-counted 9, total counted 169 vs 174-186 real

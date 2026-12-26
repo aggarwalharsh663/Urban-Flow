@@ -1,0 +1,97 @@
+import pytest
+from fastapi.testclient import TestClient
+
+import main
+from security_config import get_or_create_api_token
+from services.vit_controller import assign_directions, control_junction
+
+
+def approach(from_deg, vehicles=0, stopped=0, wait=0, emergency=False):
+    return {"from_deg": from_deg, "vehicles": vehicles, "stopped": stopped, "wait_seconds": wait, "emergency": emergency}
+
+
+def junction(approaches, current=0, elapsed=10):
+    return {"id": "J2", "name": "H Block jn", "current": current, "elapsed": elapsed, "approaches": approaches}
+
+
+def test_directions_are_distinct_and_match_bearing():
+    assert assign_directions([2, 92, 181, 268]) == ["North", "East", "South", "West"]
+    assert len(set(assign_directions([40, 50, 60]))) == 3
+    assert len(assign_directions([0, 60, 120, 180, 240])) == 5
+
+
+def test_empty_green_moves_to_busiest_approach():
+    result = control_junction(junction([approach(0), approach(90, 3, 3, 5), approach(180, 12, 10, 20)]))
+    assert result["approach"] == 2 and result["direction"] == "South"
+
+
+def test_holds_green_while_time_remains_then_switches():
+    roads = [approach(0, 10, 0, 0), approach(90, 4, 4, 10)]
+    assert control_junction(junction(roads, elapsed=6))["approach"] == 0
+    assert control_junction(junction(roads, elapsed=200))["approach"] == 1
+
+
+def test_minimum_green_and_longest_wait():
+    roads = [approach(0), approach(90, 20, 20, 10), approach(180, 1, 1, 75)]
+    assert control_junction(junction(roads, elapsed=2))["approach"] == 0
+    assert control_junction(junction(roads, elapsed=6))["approach"] == 2
+
+
+def test_ambulance_goes_first():
+    roads = [approach(0, 20, 0, 0), approach(90, 1, 1, 1, emergency=True)]
+    result = control_junction(junction(roads, elapsed=1))
+    assert result["approach"] == 1 and result["emergency"]
+
+
+def test_busier_approach_gets_more_green():
+    result = control_junction(junction([approach(0, 20, 5, 5), approach(180, 3, 3, 5)]))
+    assert result["green_times"][0] > result["green_times"][1]
+
+
+@pytest.fixture
+def client():
+    return TestClient(main.app)
+
+
+def test_endpoint_needs_auth_and_validates(client):
+    body = {"junctions": [junction([approach(0, 2), approach(180, 5, 5, 9)])]}
+    assert client.post("/api/vit/control", json=body).status_code == 401
+    headers = {"X-API-Token": get_or_create_api_token()}
+    ok = client.post("/api/vit/control", json=body, headers=headers)
+    assert ok.status_code == 200 and ok.json()["commands"][0]["id"] == "J2"
+    body["junctions"][0]["current"] = 5
+    assert client.post("/api/vit/control", json=body, headers=headers).status_code == 422
+
+
+def test_only_the_simulation_can_be_framed(client):
+    sim = client.get("/vit-sim/index.html")
+    assert sim.status_code == 200
+    assert sim.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert "'unsafe-inline'" not in sim.headers["Content-Security-Policy"].split("script-src")[1].split(";")[0]
+    assert client.get("/api/health").headers["X-Frame-Options"] == "DENY"
+    assert client.get("/vit-sim/../backend/main.py").status_code == 404
+
+
+def test_missing_corridor_addon_answers_503(client):
+    headers = {"X-API-Token": get_or_create_api_token()}
+    if not isinstance(main.SIM_BRIDGE_CLIENT, getattr(main, "_AddOnMissing", ())):
+        pytest.skip("corridor add-on installed")
+    assert client.get("/api/v1/bridge/health", headers=headers).status_code == 503
+
+
+def test_multi_video_report_is_saved_without_corridor_addon(client, tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    clip = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"mp4v"), 5, (320, 240))
+    for i in range(10):
+        writer.write(np.full((240, 320, 3), 60 + i, dtype=np.uint8))
+    writer.release()
+    response = client.post(
+        "/api/analyse-multi-video",
+        headers={"X-API-Token": get_or_create_api_token()},
+        files={"north_file": ("n.mp4", clip.read_bytes(), "video/mp4")},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["source"] == "multi_video"

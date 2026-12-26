@@ -1,0 +1,2 @@
+{"default": {"approach_zone": [[0.432, 0.434], [0.551, 0.434], [0.83, 1.0], [0.13, 1.0]],
+             "approach_side": "right", "median_x": 0.08, "edge_x": 0.0, "horizon_y": 0.42, "cross_traffic_y": 0.0}}
