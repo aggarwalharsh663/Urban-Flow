@@ -958,3 +958,38 @@ h1,h2,h3,p{margin-top:0}
   border: 1px dashed var(--border, rgba(148, 163, 184, 0.35));
   font-size: 13px;
 }
+
+/* VIT campus live control */
+.vit-stage{display:flex;flex-direction:column;border:3px solid var(--rule);background:var(--card);scroll-margin-top:90px}
+.vit-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:14px 18px;border-bottom:3px solid var(--rule)}
+.vit-status{flex:1 1 260px;margin:0;font:600 14px var(--font-mono);color:var(--ink)}
+.vit-tool{display:inline-flex;align-items:center;gap:7px;height:40px;padding:0 12px;border:2px solid var(--rule);background:var(--card);color:var(--ink);font:700 12px var(--font-mono);cursor:pointer}
+.vit-tool:hover:not(:disabled){background:var(--paper-2)}
+.vit-tool:disabled{opacity:.45;cursor:not-allowed}
+.vit-error{margin:0;padding:10px 18px;background:var(--stop);color:#fff;font:600 13px var(--font-mono)}
+.vit-frame{position:relative;height:min(68vh,720px);min-height:380px;background:#0b0f14}
+.vit-frame iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.vit-loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:10px;color:#eef2f6;font:600 14px var(--font-mono);pointer-events:none}
+.vit-stage:fullscreen .vit-frame{flex:1;height:auto;min-height:0}
+.vit-metrics{display:grid;grid-template-columns:repeat(4,1fr);border-top:3px solid var(--rule)}
+.vit-metric{padding:14px 18px;border-right:2px solid var(--rule)}
+.vit-metric:last-child{border-right:0}
+.vit-metric-label{font:700 13px var(--font-mono)}
+.vit-metric-values{display:flex;flex-wrap:wrap;align-items:flex-end;gap:6px 18px;margin-top:8px}
+.vit-metric-values small{display:block;font-size:12px;color:var(--ink-soft)}
+.vit-metric-values strong{font:800 22px/1.1 var(--font-display);font-variant-numeric:tabular-nums;white-space:nowrap}
+.vit-change{padding:2px 7px;border:2px solid var(--rule);font:700 13px var(--font-mono);font-variant-numeric:tabular-nums}
+.vit-change.good{background:var(--go);color:#fff}
+.vit-change.bad{background:var(--stop);color:#fff}
+.vit-table-wrap{margin-top:22px;max-height:420px;overflow:auto;border:3px solid var(--rule);background:var(--card)}
+.vit-table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+.vit-table th{position:sticky;top:0;z-index:1;padding:10px 14px;background:var(--ink);color:var(--paper);text-align:left;font:700 12px var(--font-mono)}
+.vit-table td{padding:8px 14px;border-top:1px solid var(--grid-line);white-space:nowrap}
+.vit-table td button{padding:0;border:0;background:none;color:inherit;font:inherit;font-weight:700;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.vit-light{display:inline-block;width:11px;height:11px;margin-right:8px;border-radius:50%;background:var(--stop)}
+.vit-light.light-G{background:var(--go)}
+.vit-light.light-Y{background:var(--signal)}
+.vit-approaches span{display:inline-block;min-width:42px;margin-right:6px;padding:2px 7px;border:1px solid var(--ink-soft);text-align:center}
+.vit-approaches .is-green{border-color:var(--go);background:var(--go);color:#fff}
+.vit-note{margin:12px 0 0;font-size:13px;color:var(--ink-soft)}
+@media (max-width:1000px){.vit-metrics{grid-template-columns:repeat(2,1fr)}.vit-metric:nth-child(2n){border-right:0}.vit-metric:nth-child(n+3){border-top:2px solid var(--rule)}}

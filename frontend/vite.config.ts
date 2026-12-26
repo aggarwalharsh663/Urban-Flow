@@ -40,6 +40,7 @@ export default defineConfig({
             });
           },
         },
+        "/vit-sim": { target: process.env.VITE_BACKEND_URL || "http://127.0.0.1:8000", changeOrigin: true },
         "/uploads": {
           target: process.env.VITE_BACKEND_URL || "http://127.0.0.1:8000",
           changeOrigin: true,

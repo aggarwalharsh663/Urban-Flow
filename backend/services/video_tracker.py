@@ -98,7 +98,7 @@ MAX_DECODED_PIXELS = 8_294_400  # 4K UHD (3840x2160)
 MAX_FRAME_WIDTH = 3840
 MAX_FRAME_HEIGHT = 2160
 MAX_INFERENCE_DIMENSION = 1280  # Bounded resolution for YOLO inference (preserves HD details & aspect ratio)
-MAX_INFERENCE_BATCH_SIZE = 8  # Bounded batch size for streaming YOLO inference
+MAX_INFERENCE_BATCH_SIZE = 16  # Bounded batch size for streaming YOLO inference
 MAX_SAMPLED_FRAMES_PER_CLIP = 180  # Upper bound on sampled frames per clip to prevent unbounded memory
 MAX_TRACKER_TRACKS = 500
 MAX_DISAPPEARED_FRAMES = 3  # Minimum missed samples before a track is retired
@@ -1060,7 +1060,7 @@ def _analyse_directional_video_clip_impl(
     if not geometry.approach_zone and geometry.auto_detect_stop_line:
         probe = cv2.VideoCapture(str(video_path))
         try:
-            for idx in np.linspace(0, max(0, frame_count - 1), min(16, max(1, frame_count))).astype(int):
+            for idx in np.linspace(0, max(0, frame_count - 1), min(6, max(1, frame_count))).astype(int):
                 if cancellation_check and cancellation_check():
                     raise OperationCancelledError(f"Video processing cancelled during {norm_dir} analysis.")
                 probe.set(cv2.CAP_PROP_POS_FRAMES, int(idx))

@@ -36,7 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from security_config import (
     ALL_SCOPES,
@@ -112,6 +112,8 @@ async def lifespan(app: FastAPI):
     warmup_model(async_mode=True)
     yield
 
+
+from services.vit_controller import control_network
 
 app = FastAPI(
     title="Adaptive Traffic Signal System",
@@ -198,6 +200,33 @@ def _compute_index_script_hashes() -> str:
 _INDEX_SCRIPT_CSP_HASHES = _compute_index_script_hashes()
 
 
+# VIT campus simulation, embedded in the app as a same-origin frame at /vit-sim/
+VIT_SIM_DIR = Path(__file__).resolve().parent.parent / "vit_sim"
+
+
+def _build_vit_sim_csp() -> str:
+    """Allow exactly the simulation's own inline scripts plus the CDNs it already uses."""
+    import base64 as _b64
+    import hashlib as _hl
+
+    hashes = ""
+    page = VIT_SIM_DIR / "index.html"
+    if page.is_file():
+        for body in re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", page.read_text(encoding="utf-8"), re.S):
+            hashes += f" 'sha256-{_b64.b64encode(_hl.sha256(body.encode('utf-8')).digest()).decode()}'"
+    return (
+        "default-src 'self'; "
+        f"script-src 'self'{hashes} https://unpkg.com https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com; "
+        "font-src 'self' data: https://fonts.gstatic.com; "
+        "img-src 'self' data: blob: https://*.google.com https://server.arcgisonline.com https://tile.openstreetmap.org https://unpkg.com; "
+        "media-src 'self' blob:; connect-src 'self' blob: data:; frame-ancestors 'self'"
+    )
+
+
+_VIT_SIM_CSP = _build_vit_sim_csp()
+
+
 # 2. Security Headers & CSRF / Origin Validation Middleware (Finding 1 & 9)
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
@@ -228,7 +257,8 @@ async def security_middleware(request: Request, call_next):
 
     # Inject security headers
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
+    is_vit_sim = request.url.path.startswith("/vit-sim/")
+    response.headers["X-Frame-Options"] = "SAMEORIGIN" if is_vit_sim else "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
@@ -237,6 +267,9 @@ async def security_middleware(request: Request, call_next):
         # Reports and plans are per-user data: never let a browser or proxy cache them
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
+    if is_vit_sim:
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["Content-Security-Policy"] = _VIT_SIM_CSP
     if "Content-Security-Policy" not in response.headers:
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
@@ -907,7 +940,7 @@ async def analyse_multi_video_endpoint(
             )
             report["normalized_observation"] = obs_bundle
         except Exception as obs_exc:
-            logger.warning("Normalized camera observation ingestion skipped: %s", obs_exc)
+            LOGGER.warning("Normalized camera observation ingestion skipped: %s", obs_exc)
         cleanup_storage(UPLOAD_DIR, REPORT_DIR)
         return save_report_atomic(report, REPORT_DIR, source_channel="api")
     except HTTPException:
@@ -1052,14 +1085,69 @@ def get_directions(
     return {"directions": list(DIRECTIONS)}
 
 
-TRAFFIC_SIM_BASE = "http://127.0.0.1:8765"
-from sim_bridge_client import SimBridgeClient
-from services.traffic_input import TrafficInputManager
-from services.corridor_runtime import CorridorRuntime
+class VitApproach(BaseModel):
+    from_deg: float = Field(ge=0, le=360)
+    vehicles: int = Field(ge=0, le=500)
+    stopped: int = Field(ge=0, le=500)
+    wait_seconds: float = Field(ge=0, le=100000)
+    emergency: bool = False
 
-SIM_BRIDGE_CLIENT = SimBridgeClient(base_url=TRAFFIC_SIM_BASE, timeout=1.5)
-GLOBAL_TRAFFIC_INPUT = TrafficInputManager()
-GLOBAL_CORRIDOR_RUNTIME = CorridorRuntime()
+
+class VitJunction(BaseModel):
+    id: str = Field(pattern=r"^J\d{1,6}$")
+    name: str = Field(min_length=1, max_length=100)
+    current: int = Field(ge=0, le=7)
+    elapsed: float = Field(ge=0, le=1000000)
+    approaches: list[VitApproach] = Field(min_length=2, max_length=8)
+
+    @model_validator(mode="after")
+    def current_must_exist(self):
+        if self.current >= len(self.approaches):
+            raise ValueError("current must be the index of one of the approaches.")
+        return self
+
+
+class VitControlInput(BaseModel):
+    junctions: list[VitJunction] = Field(min_length=1, max_length=64)
+
+
+@app.post("/api/vit/control")
+def vit_control(
+    request: Request,
+    payload: VitControlInput,
+    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+) -> dict:
+    """Decide the light of every junction in the VIT campus simulation from its live traffic."""
+    enforce_rate_limit(request, category="vit_control")
+    return {"commands": control_network([j.model_dump() for j in payload.junctions])}
+
+
+if VIT_SIM_DIR.is_dir():
+    app.mount("/vit-sim", StaticFiles(directory=str(VIT_SIM_DIR), html=True), name="vit_sim")
+
+
+TRAFFIC_SIM_BASE = "http://127.0.0.1:8765"
+
+# The corridor simulator is an optional add-on. Without its modules the rest of the app still
+# runs and only the corridor endpoints answer 503.
+try:
+    from sim_bridge_client import SimBridgeClient
+    from services.traffic_input import TrafficInputManager
+    from services.corridor_runtime import CorridorRuntime
+
+    SIM_BRIDGE_CLIENT = SimBridgeClient(base_url=TRAFFIC_SIM_BASE, timeout=1.5)
+    GLOBAL_TRAFFIC_INPUT = TrafficInputManager()
+    GLOBAL_CORRIDOR_RUNTIME = CorridorRuntime()
+except ModuleNotFoundError as exc:
+    if exc.name not in {"sim_bridge_client", "services.traffic_input", "services.corridor_runtime"}:
+        raise
+    LOGGER.warning("Corridor simulator add-on is not installed (%s missing).", exc.name)
+
+    class _AddOnMissing:
+        def __getattr__(self, name: str):
+            raise HTTPException(status_code=503, detail="The corridor simulator add-on is not installed.")
+
+    SIM_BRIDGE_CLIENT = GLOBAL_TRAFFIC_INPUT = GLOBAL_CORRIDOR_RUNTIME = _AddOnMissing()
 
 
 def _proxy_sim_request(path: str, payload: dict | None = None) -> tuple[int, dict]:
@@ -1308,7 +1396,7 @@ async def corridor_dashboard_state(
             try:
                 GLOBAL_TRAFFIC_INPUT.ingest_simulation_states(j_body["junctions"])
             except ValueError as exc:
-                logger.warning("Skipping invalid simulation state snapshot: %s", exc)
+                LOGGER.warning("Skipping invalid simulation state snapshot: %s", exc)
 
     obs_all = GLOBAL_TRAFFIC_INPUT.get_all_observations()
     source_status = GLOBAL_TRAFFIC_INPUT.get_source_status()

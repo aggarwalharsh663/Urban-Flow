@@ -32,7 +32,9 @@ class TestIframeCspAndFramingSecurity(unittest.TestCase):
     def test_urbanflow_backend_and_electron_csp_allow_only_exact_simulator_origin(self):
         main_py = (BACKEND_DIR / "main.py").read_text(encoding="utf-8")
         self.assertIn("frame-src 'self' http://127.0.0.1:8765 http://localhost:8765;", main_py)
-        self.assertIn('response.headers["X-Frame-Options"] = "DENY"', main_py)
+        # Only the app's own VIT simulation page may be framed, and only by the app itself.
+        self.assertIn('is_vit_sim = request.url.path.startswith("/vit-sim/")', main_py)
+        self.assertIn('response.headers["X-Frame-Options"] = "SAMEORIGIN" if is_vit_sim else "DENY"', main_py)
 
         electron_js = (ROOT_DIR / "frontend" / "electron" / "main.cjs").read_text(encoding="utf-8")
         self.assertIn("frame-src 'self' http://127.0.0.1:8765;", electron_js)

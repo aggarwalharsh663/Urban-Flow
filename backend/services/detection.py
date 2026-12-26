@@ -38,13 +38,19 @@ except ImportError:
 
 logger = logging.getLogger("urban_flow.detection")
 
-# Fine-tuned VIT Campus Sim model first (fast yolov8s architecture + VIT 3D vehicle accuracy).
+# Real cameras and photos: the standard models. They find more on real photos than the simulation models.
 MODEL_FILES = (
-    "urbanflow_vit_sim.pt",
     "yolov8s.pt",
     "yolov8n.pt",
     "yolov8m.pt",
+    "urbanflow_vit_sim.pt",
 )
+# Trained on the VIT simulation in dry, night, rain and fog. run_vit_demo.py selects it through YOLO_MODEL_PATH.
+VIT_MODEL_FILE = "urbanflow_vit_weather.pt"
+# Settings with the smallest counting error on 256 simulation pictures kept out of training.
+VIT_CONFIDENCE = 0.15
+VIT_MAX_OVERLAP = 0.55
+VIT_MAX_ENCLOSED = 0.90
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck"}
 # COCO class IDs: 0: person, 2: car, 3: motorcycle, 5: bus, 7: truck, 67: cell phone
 DETECTION_CLASS_IDS = [0, 2, 3, 5, 7, 67]
@@ -423,9 +429,16 @@ def _intersection_over_union(first: list[int], second: list[int]) -> float:
     return intersection / union if union > 0 else 0.0
 
 
-def _is_duplicate_or_enclosed(first: list[int], second: list[int]) -> bool:
+def _uses_vit_model() -> bool:
+    path = _available_model_path()
+    return path is not None and path.name == VIT_MODEL_FILE
+
+
+def _is_duplicate_or_enclosed(
+    first: list[int], second: list[int], max_overlap: float = 0.40, max_enclosed: float = 0.65
+) -> bool:
     """Checks whether two bounding boxes refer to the same physical vehicle."""
-    if _intersection_over_union(first, second) > 0.40:
+    if _intersection_over_union(first, second) > max_overlap:
         return True
 
     left = max(first[0], second[0])
@@ -439,7 +452,7 @@ def _is_duplicate_or_enclosed(first: list[int], second: list[int]) -> bool:
     first_area = (first[2] - first[0]) * (first[3] - first[1])
     second_area = (second[2] - second[0]) * (second[3] - second[1])
     smaller_area = min(first_area, second_area)
-    return smaller_area > 0 and (intersection / smaller_area) > 0.65
+    return smaller_area > 0 and (intersection / smaller_area) > max_enclosed
 
 
 def assign_direction(box: list[int], width: int, height: int, is_quad: bool = False, is_perspective: bool = False) -> str:
@@ -530,6 +543,7 @@ def _detect_candidates(
     if model is None:
         model = _get_model()
     is_grid = _is_quad_cctv_grid(frame)
+    vit_model = _uses_vit_model()
     candidates = []
     total_pedestrians = 0
 
@@ -546,7 +560,7 @@ def _detect_candidates(
                 frame,
                 verbose=False,
                 classes=DETECTION_CLASS_IDS,
-                conf=0.08,
+                conf=VIT_CONFIDENCE if vit_model else 0.08,
                 imgsz=imgsz,
             )[0]
 
@@ -622,7 +636,7 @@ def _detect_candidates(
                 frame,
                 verbose=False,
                 classes=DETECTION_CLASS_IDS,
-                conf=0.10,
+                conf=VIT_CONFIDENCE if vit_model else 0.10,
                 imgsz=imgsz,
             )[0]
 
@@ -655,7 +669,12 @@ def _detect_candidates(
             # filter out non-road areas: rooftop AC outdoor units and off-street parking stalls.
             # Direct orthogonal overhead intersection views (square 1:1 aspect ratio) remain completely untouched.
             is_perspective = (width / height) > 1.35
-            if is_perspective:
+            if vit_model:
+                # Junction cameras: the position rules below were made for one overhead photo and
+                # would drop real vehicles here. Only skip vehicles too small to count reliably.
+                if bh < height / 36:
+                    continue
+            elif is_perspective:
                 if (bw / width) < 0.022 or (bh / height) < 0.035:
                     continue
 
@@ -689,9 +708,10 @@ def _detect_candidates(
         raise OperationCancelledError("Detection was cancelled before duplicate suppression.")
 
     # Class-agnostic duplicate suppression
+    limits = (VIT_MAX_OVERLAP, VIT_MAX_ENCLOSED) if vit_model else (0.40, 0.65)
     accepted: list[dict] = []
     for cand in sorted(candidates, key=lambda item: item["confidence"], reverse=True):
-        if any(_is_duplicate_or_enclosed(cand["box"], prev["box"]) for prev in accepted):
+        if any(_is_duplicate_or_enclosed(cand["box"], prev["box"], *limits) for prev in accepted):
             continue
         accepted.append(cand)
 

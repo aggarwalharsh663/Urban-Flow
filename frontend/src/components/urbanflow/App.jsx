@@ -9,6 +9,7 @@
 
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { parseErrorMessage } from "../../lib/error-parser";
+import VitLive from "./VitLive.jsx";
 import {
   AlertTriangle, ArrowDown, ArrowDownLeft, ArrowUp, ArrowUpRight, BarChart3,
   CarFront, ChevronRight, CircleHelp, Clock3, Download, FileImage,
@@ -155,6 +156,13 @@ function Header({ health, theme, onToggleTheme, activeNav = "dashboard", onNavCl
           onClick={(e) => handleNavClick(e, "dashboard", "dashboard")}
         >
           Dashboard
+        </a>
+        <a
+          className={activeNav === "vit-live" ? "active" : ""}
+          href="#vit-live"
+          onClick={(e) => handleNavClick(e, "vit-live", "vit-live")}
+        >
+          VIT live
         </a>
         <a
           className={activeNav === "analysis" ? "active" : ""}
@@ -1401,6 +1409,7 @@ export default function App() {
     const handleScroll = () => {
       const navSections = [
         { id: "dashboard", key: "dashboard" },
+        { id: "vit-live", key: "vit-live" },
         { id: "analysis", key: "analysis" },
         { id: "results", key: "results" },
         { id: "safety", key: "safety" },
@@ -1548,6 +1557,7 @@ export default function App() {
     {health?.apiAvailable && (!health.computerVisionReady || !health.modelAvailable) && <div className="setup-notice setup-notice-warning" role="status"><Info size={17} /><div><strong>{!health.computerVisionReady ? "Image/video analysis needs setup" : "Local YOLO model is missing"}</strong><p>{!health.computerVisionReady ? `Missing packages: ${health.missingDependencies.join(", ") || "OpenCV and Ultralytics"}. Run .\\backend\\setup.ps1, then restart the backend.` : "Download yolov8n.pt into backend\\, then restart the backend. Simulated counts are ready now."}</p></div></div>}
     <main>
       <Dashboard report={report} setJunctionName={setJunctionName} onNavClick={setActiveNav} />
+      <VitLive apiReady={Boolean(health?.apiAvailable && !health.authRequired)} />
       <AnalysisSection onReport={showReport} junctionName={junctionName} greenBudget={greenBudget} onBudgetChange={(b) => { setGreenBudget(b); if (report) { setReport(updateReportBudget(report, b)); if (report.report_id) { request(`/api/reports/${report.report_id}/cycle`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ green_budget: b }) }).then(setReport).catch(() => {}); } } }} health={health} />
       <Results report={report} onUpdateReport={setReport} />
       <Safety />
