@@ -343,7 +343,8 @@ def test_the_simulator_limits_its_connections(monkeypatch):
     try:
         for _ in range(10):
             sockets.append(socket.create_connection(server.server_address, timeout=5))
-        time.sleep(0.5)
+        assert until(lambda: threading.active_count() - before == 3)
+        time.sleep(0.2)
         assert threading.active_count() - before == 3
         for s in sockets:
             s.close()
