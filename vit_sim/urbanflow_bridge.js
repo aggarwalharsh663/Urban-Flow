@@ -25,7 +25,7 @@
   const css = document.createElement('style');
   css.textContent = `
   body.uf #title,body.uf #stats,body.uf #help,body.uf .tag.j,body.uf #jcRec{display:none!important}
-  body.uf #dock .grp:nth-child(2),body.uf #dock .grp:nth-child(4),body.uf #dock .grp:nth-child(5)>:not(#qual){display:none}
+  body.uf #dock .grp:nth-child(4),body.uf #dock .grp:nth-child(5)>:not(#qual){display:none}
   #ufBanner{top:14px;left:14px;padding:10px 14px;display:flex;align-items:center;gap:12px;font:600 13px 'Chakra Petch',sans-serif;border-left:5px solid var(--r)}
   #ufBanner b{display:block;font-size:17px;line-height:1.15}
   #ufBanner span{color:var(--dim)}
