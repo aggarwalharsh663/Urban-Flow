@@ -28,8 +28,10 @@ def state():
     assert k.GetProcessInformation(ctypes.c_void_p(k.GetCurrentProcess()), 4, s, 12)
     return s[1], s[2]
 before = state()
+before_prio = k.GetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()))
 exec(sys.argv[2])
-print(before, state(), k.GetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess())))
+after_prio = k.GetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()))
+print(before, state(), before_prio, after_prio)
 """
 
 
@@ -42,7 +44,11 @@ def ask(code):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 def test_full_speed_without_a_higher_priority():
     answer = ask("from services.cpu_speed import use_full_cpu_speed; assert use_full_cpu_speed()")
-    assert answer == f"(0, 0) (1, 0) {NORMAL}"
+    before_part, rest = answer.split(") (", 1)
+    after_part, prios = rest.split(") ", 1)
+    before_prio, after_prio = prios.split()
+    assert f"{before_part})" == "(0, 0)" and f"({after_part})" == "(1, 0)"
+    assert int(after_prio) == int(before_prio)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
