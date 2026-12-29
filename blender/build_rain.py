@@ -1,3 +1,10 @@
+# Urban Flow - Adaptive Traffic Signal System
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+#
+# Original Author & Sole Intellectual Property Owner: Urban Flow
+# Any additions, modifications, or contributed files to this project automatically
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+
 """Models the rain artwork in Blender and renders it to textures for the VIT simulation.
    blender -b --factory-startup -P build_rain.py -- <out_dir> [drops,splash,spray,puddle,dirt]
    lens_drops.png  water drops on the camera glass (R,G slope of the water, B thickness)      lens_ids.png  one grey value per drop

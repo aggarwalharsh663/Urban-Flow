@@ -1,3 +1,10 @@
+# Urban Flow - Adaptive Traffic Signal System
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+#
+# Original Author & Sole Intellectual Property Owner: Urban Flow
+# Any additions, modifications, or contributed files to this project automatically
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+
 """Builds every road vehicle of the VIT simulation in Blender and exports them for the browser.
    blender -b --factory-startup -P build_vehicles.py -- <out.bin> [preview_dir] [only,names]
 Writes vehicles.blend next to this file so the models can be opened and edited."""

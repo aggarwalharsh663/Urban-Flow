@@ -1,3 +1,10 @@
+# Urban Flow - Adaptive Traffic Signal System
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+#
+# Original Author & Sole Intellectual Property Owner: Urban Flow
+# Any additions, modifications, or contributed files to this project automatically
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+
 """Models wall, paving and road surfaces in Blender and renders them to textures for the VIT simulation.
    blender -b --factory-startup -P build_surfaces.py -- <out_dir> <pier|grid|amen|shop|paver|noise>"""
 import bpy, sys, os, math, random

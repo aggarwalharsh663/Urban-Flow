@@ -1,4 +1,11 @@
 @echo off
+rem Urban Flow - Adaptive Traffic Signal System
+rem Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+rem
+rem Original Author & Sole Intellectual Property Owner: Urban Flow
+rem Any additions, modifications, or contributed files to this project automatically
+rem and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+
 rem Rebuilds every 3D asset of the VIT simulation. Takes about 6 minutes.
 rem Manual edits saved in the .blend files are overwritten: change the .py files instead.
 setlocal

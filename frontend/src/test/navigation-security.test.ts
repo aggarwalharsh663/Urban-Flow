@@ -42,28 +42,28 @@ describe('Navigation Security & External URL Opening Architecture', () => {
   });
 
   describe('12 Core Security Test Scenarios', () => {
-    // 1. Trusted HTTP URL
-    it('1. Trusted HTTP URL: validates as trusted and opens without dialog confirmation', async () => {
+    // 1. Plain HTTP URL on an allowlisted domain (UF-24: unencrypted pages always ask first)
+    it('1. Plain HTTP URL: remains valid but is not trusted without HTTPS and requires confirmation (UF-24)', async () => {
       const url = 'http://github.com/harsh-aggarwal/Urban-Flow';
       const validation = validateExternalUrl(url);
 
       expect(validation.valid).toBe(true);
-      expect(validation.isTrusted).toBe(true);
+      expect(validation.isTrusted).toBe(false);
       expect(validation.protocol).toBe('http:');
       expect(validation.hostname).toBe('github.com');
 
       const mockShellOpen = vi.fn().mockResolvedValue(undefined);
-      const mockDialog = vi.fn();
+      const mockDialog = vi.fn().mockResolvedValue({ response: 1 }); // Cancel
 
       const result = await openExternalUrl(url, {
         shellOpenFn: mockShellOpen,
         dialogFn: mockDialog,
       });
 
-      expect(result.opened).toBe(true);
-      expect(result.isTrusted).toBe(true);
-      expect(mockShellOpen).toHaveBeenCalledWith(url);
-      expect(mockDialog).not.toHaveBeenCalled();
+      expect(result.opened).toBe(false);
+      expect(result.isTrusted).toBe(false);
+      expect(mockDialog).toHaveBeenCalledTimes(1);
+      expect(mockShellOpen).not.toHaveBeenCalled();
     });
 
     // 2. Trusted HTTPS URL
