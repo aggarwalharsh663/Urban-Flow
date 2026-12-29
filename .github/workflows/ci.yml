@@ -166,8 +166,9 @@ jobs:
         run: |
           npm run build
           if ($LASTEXITCODE -ne 0) { throw "The frontend could not be built" }
-          $changed = git status --porcelain --no-renames -- dist/client/assets
-          if ($changed) { throw "frontend/dist does not match the source. Run 'npm run build' and commit frontend/dist: $changed" }
+          $changed = git diff --ignore-cr-at-eol --name-only -- dist/client/assets
+          $untracked = git ls-files --others --exclude-standard -- dist/client/assets
+          if ($changed -or $untracked) { throw "frontend/dist does not match the source. Run 'npm run build' and commit frontend/dist: $changed $untracked" }
 
       - name: Run Electron Security Tests
         working-directory: frontend
