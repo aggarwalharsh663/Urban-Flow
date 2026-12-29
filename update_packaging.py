@@ -74,7 +74,7 @@ def keygen(key_file: Path, root: Path = ROOT_DIR) -> None:
         raise UpdateError("The folder for the key file does not exist")
     key_file.touch()
     # Only the current user may read it. This happens before the key is written.
-    allowed = subprocess.run(["icacls", str(key_file), "/inheritance:r", "/grant:r", f"{os.environ['USERNAME']}:F"], capture_output=True)
+    allowed = subprocess.run(["icacls", str(key_file), "/inheritance:r", "/grant:r", f"{os.environ['USERNAME']}:F", "/remove:g", "*S-1-5-18", "*S-1-5-32-544", "*S-1-3-4"], capture_output=True)
     if allowed.returncode != 0:
         key_file.unlink()
         raise UpdateError("The key file could not be protected, so no key was made")
