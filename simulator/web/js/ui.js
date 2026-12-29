@@ -35,9 +35,10 @@ function showToast(msg) {
 function closeModals() {
   document.querySelectorAll(".modal-backdrop").forEach(m => m.classList.remove("open"));
 }
+document.querySelectorAll("[data-close]").forEach(b => b.addEventListener("click", closeModals));
 
 async function postJSON(url, data) {
-  const res = await fetch(url, {
+  const res = await simFetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -210,12 +211,12 @@ class UIController {
     document.getElementById("btn-export-now").addEventListener("click", async () => {
       const res = await postJSON("/api/export", {});
       document.getElementById("export-result-msg").textContent =
-        `Exported: ${res.csv_path} & ${res.json_path}`;
+        res.ok ? `Exported ${res.files.join(" & ")} to simulator/data/results` : `Export failed: ${res.msg}`;
     });
     document.getElementById("btn-sumo-gen").addEventListener("click", async () => {
       const res = await postJSON("/api/sumo_generate", {});
       document.getElementById("export-result-msg").textContent =
-        `Generated SUMO config: ${res.config_path}`;
+        res.ok ? `Generated ${res.config_name} in simulator/data/sumo` : `Export failed: ${res.msg}`;
     });
   }
 
@@ -358,7 +359,7 @@ class UIController {
   }
 
   async _loadScenarios() {
-    const res = await fetch("/api/scenarios");
+    const res = await simFetch("/api/scenarios");
     const data = await res.json();
     const grid = document.getElementById("scenario-grid");
     grid.innerHTML = "";
@@ -382,9 +383,9 @@ class UIController {
 
   async openCompareModal() {
     document.getElementById("modal-compare").classList.add("open");
-    const sumo = await (await fetch("/api/sumo_status")).json();
+    const sumo = await (await simFetch("/api/sumo_status")).json();
     document.getElementById("sumo-status-text").textContent = sumo.available
-      ? `SUMO/TraCI Ready (${sumo.sumo_bin})`
+      ? "SUMO/TraCI Ready"
       : "SUMO binary not found (using modular engine)";
   }
 

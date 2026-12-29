@@ -1,4 +1,6 @@
 @echo off
+rem Urban Flow - Adaptive Traffic Signal System
+rem Copyright (c) 2026 Urban Flow. All rights reserved.
 rem Opens the vehicle models in the Blender installed on this PC.
 setlocal
 set "B="

@@ -13,6 +13,7 @@ and AmbulanceDetector using only real backend/simulator observations.
 """
 from __future__ import annotations
 
+import copy
 import threading
 import time
 from typing import Dict, List, Optional
@@ -60,6 +61,7 @@ class CorridorRuntime:
         self.ambulance_detector = AmbulanceDetector()
         self._last_decisions: Dict[str, dict] = {}
         self._last_emergency_decisions: Dict[str, dict] = {}
+        self._last_result: dict = {}
 
     def set_control_mode(self, mode: str) -> str:
         m = str(mode or "").strip().lower()
@@ -68,6 +70,17 @@ class CorridorRuntime:
         with self._lock:
             self.control_mode = m
             return self.control_mode
+
+    def set_scenario(self, scenario: str) -> None:
+        with self._lock:
+            self.scenario = scenario
+
+    def snapshot(self) -> dict:
+        """The last decisions, without deciding anything new. Safe for requests that must not change anything (FM-3)."""
+        with self._lock:
+            result = copy.deepcopy(self._last_result) if self._last_result else self.evaluate({})
+            result.update(control_mode=self.control_mode, scenario=self.scenario, emergency_history=list(self.emergency_coord.decision_log[-25:]))
+            return result
 
     def evaluate(
         self,
@@ -82,7 +95,7 @@ class CorridorRuntime:
         now = time.time() if now_epoch is None else float(now_epoch)
         with self._lock:
             if not observations_by_junction:
-                return {
+                self._last_result = {
                     "control_mode": self.control_mode,
                     "scenario": self.scenario,
                     "has_live_observations": False,
@@ -92,6 +105,7 @@ class CorridorRuntime:
                     "emergency_history": list(self.emergency_coord.decision_log[-25:]),
                     "ambulance_detector": self.ambulance_detector.get_model_status(),
                 }
+                return self._last_result
 
             jstates_for_eval: Dict[str, dict] = {}
             for jid, bundle in observations_by_junction.items():
@@ -155,7 +169,7 @@ class CorridorRuntime:
 
             self._last_decisions = coord_decisions
             self._last_emergency_decisions = emg_decisions
-            return {
+            self._last_result = {
                 "control_mode": self.control_mode,
                 "scenario": self.scenario,
                 "has_live_observations": True,
@@ -165,6 +179,7 @@ class CorridorRuntime:
                 "emergency_history": list(self.emergency_coord.decision_log[-25:]),
                 "ambulance_detector": self.ambulance_detector.get_model_status(),
             }
+            return self._last_result
 
     def trigger_simulated_emergency(
         self,

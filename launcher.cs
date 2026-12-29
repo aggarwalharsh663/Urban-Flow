@@ -44,41 +44,6 @@ namespace UrbanFlowLauncher
         [DllImport("user32.dll")]
         private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool DeleteFile(string lpFileName);
-
-        private static void UnblockFile(string path)
-        {
-            try
-            {
-                if (File.Exists(path))
-                {
-                    // Deletes NTFS Zone.Identifier stream (Mark of the Web) to prevent SmartScreen popups
-                    DeleteFile(path + ":Zone.Identifier");
-                }
-            }
-            catch
-            {
-                // Silently ignore if not on NTFS or stream absent
-            }
-        }
-
-        private static void UnblockDirectory(string dirPath, string searchPattern)
-        {
-            try
-            {
-                if (Directory.Exists(dirPath))
-                {
-                    foreach (string file in Directory.GetFiles(dirPath, searchPattern, SearchOption.AllDirectories))
-                    {
-                        UnblockFile(file);
-                    }
-                }
-            }
-            catch { }
-        }
-
         private static bool IsPathWithinAllowedRoots(string path, List<string> allowedRoots)
         {
             if (allowedRoots == null || allowedRoots.Count == 0) return true;
@@ -259,7 +224,7 @@ namespace UrbanFlowLauncher
             return false;
         }
 
-        public static bool LaunchElectron(string baseDir, string extraArgs = null)
+        public static bool LaunchElectron(string baseDir)
         {
             // 1. If Urban Flow.vbs exists in baseDir or its parent, launch via wscript.exe (SAC-compliant unified runner)
             string vbs = Path.Combine(baseDir, "Urban Flow.vbs");
@@ -283,28 +248,18 @@ namespace UrbanFlowLauncher
             {
                 try
                 {
-                    UnblockFile(electronExe);
-
-                    try
-                    {
-                        string nodeModules = Path.Combine(frontendDir, "node_modules");
-                        UnblockDirectory(nodeModules, "*.node");
-                        UnblockDirectory(nodeModules, "*.exe");
-                    }
-                    catch { }
-
                     ProcessStartInfo psi = new ProcessStartInfo();
                     psi.FileName = electronExe;
-                    string arguments = "\"" + frontendDir + "\"";
-                    if (!string.IsNullOrWhiteSpace(extraArgs))
-                    {
-                        arguments += " " + extraArgs.Trim();
-                    }
-                    psi.Arguments = arguments;
+                    // Only the folder. Switches given to this program would reach Electron, which has some that start
+                    // other programs or open a debugging port (UF-17). Urban Flow itself reads no arguments.
+                    psi.Arguments = "\"" + frontendDir + "\"";
                     psi.WorkingDirectory = frontendDir;
                     psi.WindowStyle = ProcessWindowStyle.Normal;
                     psi.CreateNoWindow = false;
                     psi.UseShellExecute = true;
+                    // With these settings Electron would load other code or run as plain Node.js. A child gets a copy of them.
+                    Environment.SetEnvironmentVariable("ELECTRON_RUN_AS_NODE", null);
+                    Environment.SetEnvironmentVariable("NODE_OPTIONS", null);
 
                     Process.Start(psi);
                     return true;
@@ -319,7 +274,7 @@ namespace UrbanFlowLauncher
         }
 
         [STAThread]
-        static void Main(string[] args)
+        static void Main()
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -345,14 +300,6 @@ namespace UrbanFlowLauncher
 
                 try
                 {
-                    // Unblock launcher executable itself if extracted from a web download archive
-                    try
-                    {
-                        string currentExe = Process.GetCurrentProcess().MainModule.FileName;
-                        UnblockFile(currentExe);
-                    }
-                    catch { }
-
                     // 1. If Urban Flow.vbs exists in appDir or its parent, launch via wscript.exe (SAC-compliant unified runner)
                     string vbsPath = Path.Combine(appDir, "Urban Flow.vbs");
                     if (!File.Exists(vbsPath) && Directory.GetParent(appDir) != null)
@@ -372,16 +319,11 @@ namespace UrbanFlowLauncher
                     string electronExe, workingDir;
                     if (!LocateElectron(appDir, out electronExe, out workingDir))
                     {
-                        // Search for Urban Flow Setup.exe in nearby locations
-                        string parentDir = null;
-                        try { parentDir = Directory.GetParent(appDir) != null ? Directory.GetParent(appDir).FullName : null; } catch { }
-
+                        // Only an installer in the program's own folder is offered. Any web page can put a file named
+                        // "Urban Flow Setup.exe" into Downloads, so the launcher must not recommend that one (UF-17).
                         string[] candidateInstallerPaths = new string[]
                         {
                             Path.Combine(appDir, "Urban Flow Setup.exe"),
-                            parentDir != null ? Path.Combine(parentDir, "Urban Flow Setup.exe") : "",
-                            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Urban Flow Setup.exe"),
-                            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "Urban Flow Setup.exe"),
                         };
 
                         string foundInstaller = null;
@@ -417,7 +359,7 @@ namespace UrbanFlowLauncher
                         }
 
                         MessageBox.Show(
-                            "Urban Flow requires the bundled Electron runtime to run securely with Smart App Control.\n\n" +
+                            "Urban Flow requires the bundled Electron runtime.\n\n" +
                             "The runtime was not found at:\n" + Path.Combine(appDir, "frontend", "node_modules", "electron", "dist", "electron.exe") + "\n\n" +
                             "Please run 'Urban Flow Setup.exe' to install or repair the application.",
                             "Urban Flow Setup Required",
@@ -427,13 +369,7 @@ namespace UrbanFlowLauncher
                         return;
                     }
 
-                    string forwardArgs = null;
-                    if (args != null && args.Length > 0)
-                    {
-                        forwardArgs = string.Join(" ", args);
-                    }
-
-                    if (!LaunchElectron(workingDir, forwardArgs))
+                    if (!LaunchElectron(workingDir))
                     {
                         throw new Exception("Failed to start Electron process from: " + electronExe);
                     }

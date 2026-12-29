@@ -1,5 +1,12 @@
+// Urban Flow - Adaptive Traffic Signal System
+// Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+//
+// Original Author & Sole Intellectual Property Owner: Urban Flow
+// Any additions, modifications, or contributed files to this project automatically
+// and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+
 /* Rain and camera-lens effects for the VIT simulation. Artwork: blender/build_rain.py
- *   rain : 0 dry, 1 light, 2 heavy, 3 monsoon, 4 fog, 5 dense fog -> wet roads, reflecting puddles, streaks, splashes, wheel spray, haze
+ *   rain : 0 dry, 1 light, 2 heavy, 3 monsoon, 4 fog, 5 dense fog, 6 cloudy -> wet roads, reflecting puddles, streaks, splashes, wheel spray, haze
  *   lens : clear | auto | drops | water | fog | focus | dirty (camera views only), strength 0..1
  * Every camera has its own seed, so two cameras never carry the same drops. */
 window.__makeWeather = async function (E) {
@@ -14,18 +21,19 @@ window.__makeWeather = async function (E) {
               { wet: .85, sky: .86, pud: .22, n: 8500, spl: 900, fog: .0046, v: 8, mist: 0 },
               { wet: 1, sky: 1, pud: .40, n: 18000, spl: 2000, fog: .0100, v: 9, mist: 0 },
               { wet: .16, sky: .72, pud: 0, n: 0, spl: 0, fog: .0135, v: 7, mist: .85 },   // fog: about 150 m of sight
-              { wet: .19, sky: .85, pud: 0, n: 0, spl: 0, fog: .0250, v: 7, mist: 1 }];     // dense fog: about 70 m
+              { wet: .19, sky: .85, pud: 0, n: 0, spl: 0, fog: .0250, v: 7, mist: 1 },     // dense fog: about 70 m
+              { wet: 0, sky: .62, pud: 0, n: 0, spl: 0, fog: .00035, v: 7, mist: 0 }];   // cloudy, dry
   const W = { level: 0, lens: 'clear', strength: 1, cur: { ...LV[0] }, reflect: true, night: 0, fogBase: .00021, T: 0 };
   const lerp = (a, b, t) => a + (b - a) * t, cl = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
 
   /* ---- wet road: darker asphalt, puddles where the Blender map says water collects, mirror image of the scene ---- */
   const blank = new THREE.DataTexture(new Uint8Array(4), 1, 1); blank.needsUpdate = true;
-  const U = { uWet: { value: 0 }, uPud: { value: 0 }, uFall: { value: 0 }, uWT: { value: 0 }, tPud: { value: tPud }, tRefl: { value: blank }, uReflM: { value: new THREE.Matrix4() }, uReflOn: { value: 0 }, uSkyZ: { value: new THREE.Color() }, uSkyH: { value: new THREE.Color() } };
+  const U = { uWet: { value: 0 }, uPud: { value: 0 }, uFall: { value: 0 }, uWT: { value: 0 }, tPud: { value: tPud }, tRefl: { value: blank }, uReflM: { value: new THREE.Matrix4() }, uReflOn: { value: 0 }, uReflLin: { value: 0 }, uSkyZ: { value: new THREE.Color() }, uSkyH: { value: new THREE.Color() } };
   function wetRoad(m, flat = 1) {
     m.onBeforeCompile = s => {
       Object.assign(s.uniforms, U);
       s.vertexShader = 'varying vec3 vWx;\n' + s.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vWx=(modelMatrix*vec4(transformed,1.)).xyz;');
-      s.fragmentShader = `varying vec3 vWx;uniform float uWet,uPud,uFall,uWT,uReflOn;uniform sampler2D tPud,tRefl;uniform mat4 uReflM;uniform vec3 uSkyZ,uSkyH;
+      s.fragmentShader = `varying vec3 vWx;uniform float uWet,uPud,uFall,uWT,uReflOn,uReflLin;uniform sampler2D tPud,tRefl;uniform mat4 uReflM;uniform vec3 uSkyZ,uSkyH;
       vec2 wH(vec2 p){vec3 q=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));q+=dot(q,q.yzx+33.33);return fract((q.xx+q.yz)*q.zy);}
       vec2 rings(vec2 p){vec2 g=vec2(0.);for(int k=0;k<2;k++){vec2 q=p*(k==0?2.6:4.1)+float(k)*7.7,i=floor(q);vec2 h=wH(i+float(k)*31.);float t=uWT*1.5+h.x*9.,c=floor(t),f=t-c;vec2 o=.3+.4*wH(i+c*1.7);vec2 d=q-i-o;float r=length(d),w=(r-f*.42)*34.;g+=d/max(r,1e-3)*sin(w)*exp(-w*w*.06)*(1.-f);}return g;}
       ` + s.fragmentShader
@@ -36,7 +44,7 @@ window.__makeWeather = async function (E) {
         .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
       if(uWet>.005){vec3 up=normalize((viewMatrix*vec4(0.,1.,0.,0.)).xyz);normal=normalize(mix(normal,up,min(.96,wPud+.35*wDamp))+(viewMatrix*vec4(wSl.x,0.,wSl.y,0.)).xyz*.12);}`)
         .replace('#include <opaque_fragment>', `if(uWet>.005){vec3 V=normalize(vWx-cameraPosition);float c=max(-V.y,0.),F=.02+.98*pow(1.-c,5.);vec3 R=mix(uSkyH,uSkyZ,clamp(c*1.4,0.,1.));
-       if(uReflOn>.5){vec4 q=uReflM*vec4(vWx,1.);vec2 u=q.xy/q.w+wSl*.018;float sp=mix(.05,.004,wPud);vec3 s=vec3(0.);for(int i=0;i<6;i++){float k=(float(i)-2.5)/2.5;s+=texture2D(tRefl,clamp(u+vec2(k*sp*.12,k*sp),.002,.998)).rgb;}s=pow(clamp(s/6.,0.,1.),vec3(2.2));R=s/(1.08-s);}
+       if(uReflOn>.5){vec4 q=uReflM*vec4(vWx,1.);vec2 u=q.xy/q.w+wSl*.018;float sp=mix(.05,.004,wPud);vec3 s=vec3(0.);for(int i=0;i<6;i++){float k=(float(i)-2.5)/2.5;s+=texture2D(tRefl,clamp(u+vec2(k*sp*.12,k*sp),.002,.998)).rgb;}if(uReflLin>.5){s=min(s/6.,vec3(4.));R=min(s*(1.3+s),vec3(9.));}else{s=pow(clamp(s/6.,0.,1.),vec3(2.2));R=s/(1.08-s);}}
        float k=F*mix(wDamp*.55,1.,wPud)*smoothstep(${(RY - 1).toFixed(2)},${(RY - .2).toFixed(2)},vWx.y);outgoingLight=mix(outgoingLight,R,k);}
       #include <opaque_fragment>`);
     };
@@ -58,7 +66,7 @@ window.__makeWeather = async function (E) {
     if(p.y<${RY.toFixed(2)}||a.w<.6||b.w<.6){gl_Position=vec4(2.,2.,2.,1.);return;}
     vec2 d=(b.xy/b.w-a.xy/a.w)*uPx;d=length(d)>1e-3?normalize(d):vec2(0.,1.);vec2 n=vec2(-d.y,d.x);float w=(far?.018:.0045)*projectionMatrix[1][1]*uPx.y*.5/a.w,wp=clamp(w,.55,5.);vA=(far?.26:.62)*min(1.,w/wp+.2)*smoothstep(.6,3.,a.w)*(far?1.:1.-smoothstep(16.,30.,a.w));
     vec4 q=mix(a,b,position.y);q.xy+=n*position.x*wp/uPx*2.*q.w*.5;gl_Position=q;}`,
-    `uniform vec3 uCol;varying float vA;varying vec2 vQ;void main(){float a=vA*(1.-vQ.x*vQ.x)*smoothstep(0.,.25,vQ.y)*smoothstep(1.,.6,vQ.y);gl_FragColor=vec4(uCol*1.25,a);END}`), 12);
+    `uniform vec3 uCol;varying float vA;varying vec2 vQ;void main(){float a=vA*max(0.,1.-vQ.x*vQ.x)*smoothstep(0.,.25,vQ.y)*smoothstep(1.,.6,vQ.y);gl_FragColor=vec4(uCol*1.25,a);END}`), 12);
   const splash = add(quad(2000, { s: seeds(2000) }), mat(`attribute vec4 s;uniform float uT;varying vec2 vU;varying float vA;float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
    void main(){float t=uT/.3+s.w*5.,k=mod(floor(t),977.),u=fract(t);vec3 fw=-vec3(viewMatrix[0][2],0.,viewMatrix[2][2]);fw=normalize(fw+1e-4);vec2 r=vec2(h(s.xy+k*.013),h(s.yz+k*.017))-.5;vec3 rt=vec3(-fw.z,0.,fw.x);
     vec3 p=vec3(cameraPosition.x,${(RY + .02).toFixed(2)},cameraPosition.z)+fw*(22.+r.x*40.)+rt*r.y*44.;vec3 q=p+rt*position.x*.115*(.6+.8*s.x)+vec3(0.,(position.y-.18)*.23*(.6+.8*s.x),0.);
@@ -88,18 +96,18 @@ window.__makeWeather = async function (E) {
   const mir = new Map(), mCam = new THREE.PerspectiveCamera(), bias = new THREE.Matrix4().set(.5, 0, 0, .5, 0, .5, 0, .5, 0, 0, .5, .5, 0, 0, 0, 1);
   const PY = RY + .03, pl = new THREE.Plane(), cp = new THREE.Vector4(), qv = new THREE.Vector4(), f3 = new THREE.Vector3(), sz = new THREE.Vector2();
   function mirror(cam, w, h, key) {
-    let M = mir.get(key); if (!M) { if (mir.size > 7) { const k0 = mir.keys().next().value; mir.get(k0).rt.dispose(); mir.delete(k0); } mir.set(key, M = { rt: asScreen(new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType })), m: new THREE.Matrix4(), pos: new THREE.Vector3(1e9), n: key }); }
-    const mRT = M.rt; if (key && M.pos.equals(cam.position) && (W.holdMirror || (W.shareMirror && ++M.n % 3))) { U.uReflM.value.copy(M.m); U.tRefl.value = mRT.texture; U.uReflOn.value = 1; return; } M.pos.copy(cam.position);
+    let M = mir.get(key); const lin = !!(W.linear && key === 0); if (M && M.lin !== lin) { M.rt.dispose(); mir.delete(key); M = null; } if (!M) { if (mir.size > 7) { const k0 = mir.keys().next().value; mir.get(k0).rt.dispose(); mir.delete(k0); } const nt = new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType }); mir.set(key, M = { lin, rt: lin ? nt : asScreen(nt), m: new THREE.Matrix4(), pos: new THREE.Vector3(1e9), n: key }); }
+    const mRT = M.rt; if (key && M.pos.equals(cam.position) && (W.holdMirror || (W.shareMirror && ++M.n % 3))) { U.uReflM.value.copy(M.m); U.tRefl.value = mRT.texture; U.uReflOn.value = 1; U.uReflLin.value = lin ? 1 : 0; return; } M.pos.copy(cam.position);
     const rw = Math.max(16, Math.round(w * .5)), rh = Math.max(16, Math.round(h * .5)); if (mRT.width !== rw || mRT.height !== rh) mRT.setSize(rw, rh);
     cam.updateMatrixWorld(); const p = cam.position; cam.getWorldDirection(f3); mCam.position.set(p.x, 2 * PY - p.y, p.z); 
     // mirrored camera basis: right stays, up and forward flip their height
-    const u = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion); mCam.up.set(-u.x, u.y, -u.z); mCam.lookAt(p.x + f3.x, 2 * PY - p.y - f3.y, p.z + f3.z); mCam.near = cam.near; mCam.far = Math.min(cam.far, 1500); mCam.projectionMatrix.copy(cam.projectionMatrix); mCam.updateMatrixWorld();
+    const u = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion); mCam.up.set(-u.x, u.y, -u.z); mCam.lookAt(p.x + f3.x, 2 * PY - p.y - f3.y, p.z + f3.z); mCam.near = cam.near; mCam.far = Math.min(cam.far, key === 0 && W.mirrorDraw ? 650 : 1500); mCam.projectionMatrix.copy(cam.projectionMatrix); mCam.updateMatrixWorld();
     U.uReflM.value.copy(bias).multiply(mCam.projectionMatrix).multiply(mCam.matrixWorldInverse);
     pl.set(new THREE.Vector3(0, 1, 0), -(PY + .02)).applyMatrix4(mCam.matrixWorldInverse); cp.set(pl.normal.x, pl.normal.y, pl.normal.z, pl.constant); const e = mCam.projectionMatrix.elements;
     qv.set((Math.sign(cp.x) + e[8]) / e[0], (Math.sign(cp.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]); cp.multiplyScalar(2 / cp.dot(qv)); e[2] = cp.x; e[6] = cp.y; e[10] = cp.z + 1; e[14] = cp.w; mCam.projectionMatrixInverse.copy(mCam.projectionMatrix).invert();
-    const vis = W.objects.map(o => o.visible), au = renderer.shadowMap.autoUpdate, sc = renderer.getScissorTest(), hid = E.hideInMirror().filter(o => o.visible); W.objects.forEach(o => o.visible = false); hid.forEach(o => o.visible = false);
-    U.tRefl.value = blank; U.uReflOn.value = 0; renderer.shadowMap.autoUpdate = false; renderer.setScissorTest(false); const rt = renderer.getRenderTarget(); renderer.setRenderTarget(mRT); renderer.clear(); drawOff(mCam); renderer.setRenderTarget(rt);
-    renderer.setScissorTest(sc); renderer.shadowMap.autoUpdate = au; W.objects.forEach((o, i) => o.visible = vis[i]); hid.forEach(o => o.visible = true); M.m.copy(U.uReflM.value); U.tRefl.value = mRT.texture; U.uReflOn.value = 1;
+    const vis = W.objects.map(o => o.visible), au = renderer.shadowMap.autoUpdate, sc = renderer.getScissorTest(), hid = E.hideInMirror(key).filter(o => o.visible); W.objects.forEach(o => o.visible = false); hid.forEach(o => o.visible = false);
+    U.tRefl.value = blank; U.uReflOn.value = 0; renderer.shadowMap.autoUpdate = false; renderer.setScissorTest(false); const rt = renderer.getRenderTarget(); renderer.setRenderTarget(mRT); renderer.clear(); if (key === 0 && W.mirrorDraw) W.mirrorDraw(cam, () => lin ? renderer.render(scene, mCam) : drawOff(mCam)); else drawOff(mCam); renderer.setRenderTarget(rt);
+    renderer.setScissorTest(sc); renderer.shadowMap.autoUpdate = au; W.objects.forEach((o, i) => o.visible = vis[i]); hid.forEach(o => o.visible = true); M.m.copy(U.uReflM.value); U.tRefl.value = mRT.texture; U.uReflOn.value = 1; U.uReflLin.value = lin ? 1 : 0;
   }
 
   /* ---- camera glass ---- */
@@ -136,15 +144,18 @@ window.__makeWeather = async function (E) {
    }` });
   const lScene = new THREE.Scene(), lCam = new THREE.Camera(), lq = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), lm); lq.frustumCulled = false; lScene.add(lq);
   const dm = new THREE.ShaderMaterial({ uniforms: { t: { value: shotRT.texture } }, depthTest: false, depthWrite: false, vertexShader: lm.vertexShader, fragmentShader: 'uniform sampler2D t;varying vec2 vU;void main(){vec3 c=pow(clamp(texture2D(t,vU).rgb,0.,1.),vec3(2.2));gl_FragColor=vec4(c/(1.02-c),1.);}' });
+  // builds the lens shader during loading, so the first camera picture does not stop the campus
+  W.warm = async () => { for (const [m, rt] of [[dm, kept.get(0)?.rt || mkLens()], [lm, null]]) { lq.material = m; renderer.setRenderTarget(rt); try { await Promise.race([renderer.compileAsync(lScene, lCam), new Promise(r => setTimeout(r, 15000))]); } catch (_) { } } lq.material = lm; renderer.setRenderTarget(null); };
   const hash = n => { const x = Math.sin(n * 91.345 + 3.1) * 47453.5453; return x - Math.floor(x); };
   function lensNow(seed) { // what is on this camera's glass right now
-    const k = W.strength, r = W.level, slow = f => .5 + .5 * Math.sin(W.T * f + seed * 12.9) * Math.cos(W.T * f * .61 + seed * 4.1);
+    const k = W.strength, r = W.level === 6 ? 0 : W.level, slow = f => .5 + .5 * Math.sin(W.T * f + seed * 12.9) * Math.cos(W.T * f * .61 + seed * 4.1);
     const P = { clear: {}, drops: { drops: .85 }, water: { drops: .45, run: 1, flow: 1 }, fog: { drops: .22, fog: .95 }, focus: { blur: 3 }, dirty: { dirt: 1 },
       auto: r > 3 ? { drops: .16 + .14 * (r - 4), fog: (.16 + .16 * (r - 4)) * (.6 + .6 * slow(.05)), blur: .35, dirt: .15 } : r ? { drops: [0, .32, .6, .8][r] * (.6 + .6 * slow(.05)), run: [0, 0, .55, 1][r], flow: [0, 0, .16, .62][r] * (.4 + .9 * slow(.11)), fog: [0, .1, .24, .36][r] * 1.5 * Math.max(0, slow(.037) - .25), blur: [0, .15, .45, .8][r] * (.5 + slow(.07)), dirt: .2 + .25 * hash(seed) } : { dirt: .12 } }[W.lens] || {};
     const o = {}; for (const n of ['drops', 'run', 'flow', 'fog', 'blur', 'dirt']) o[n] = (P[n] || 0) * k; return o;
   }
   W.lensState = seed => W.lensOverride || lensNow(seed);
   W.camFog = cam => { const y = cam.position.y, f = W.cur.fog / (1 + Math.max(0, y - 25) / 45); scene.fog.density = W.fogBase + (y > 60 ? Math.min(f, .8 / (y * 2.4)) : f); }; // from high above, haze never hides the campus
+  W.plain = fn => { const o = U.uReflOn.value, t = U.tRefl.value; U.uReflOn.value = 0; U.tRefl.value = blank; try { fn(); } finally { U.uReflOn.value = o; U.tRefl.value = t; } };
   W.shareMirror = true;
   W.prepare = (cam, w, h, key = 0) => { W.camFog(cam); uf.uPx.value.set(w, h); if (W.cur.wet > .05 && W.reflect && cam.position.y < 160) mirror(cam, w, h, key); else { U.uReflOn.value = 0; U.tRefl.value = blank; } };
   /* draws one camera picture into the given part of the screen (viewport as three.js takes it) */
@@ -170,7 +181,7 @@ window.__makeWeather = async function (E) {
   W.detail = 1;
   /* colours follow the sky; called from setTime */
   W.light = (zen, hor, night, dusk) => { W.night = night; U.uSkyZ.value.copy(zen); U.uSkyH.value.copy(hor); uf.uCol.value.copy(hor).multiplyScalar(1 - night * .2).addScalar(.03 + night * .05); };
-  W.set = (o, now) => { if (o.level !== undefined) W.level = cl(Math.round(o.level), 0, 5); if (o.lens) W.lens = o.lens; if (o.strength !== undefined) W.strength = cl(+o.strength); if (now) { W.cur = { ...LV[W.level] }; apply(); } };
+  W.set = (o, now) => { if (o.level !== undefined) W.level = cl(Math.round(o.level), 0, 6); if (o.lens) W.lens = o.lens; if (o.strength !== undefined) W.strength = cl(+o.strength); if (now) { W.cur = { ...LV[W.level] }; apply(); } };
   /* rain builds up over a few seconds; the road dries more slowly than the rain stops. Returns true while the light changes. */
   W.step = dt => {
     W.T += dt; uf.uT.value = W.T % 5000; U.uWT.value = W.T % 1000; const t = LV[W.level], c = W.cur; let ch = false;

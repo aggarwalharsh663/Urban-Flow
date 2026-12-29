@@ -169,7 +169,7 @@
     <div class="modal">
       <div class="modal-header">
         <div class="modal-title">Select Traffic Scenario</div>
-        <button class="btn warn" onclick="closeModals()">Close</button>
+        <button class="btn warn" data-close>Close</button>
       </div>
       <div class="scenario-grid" id="scenario-grid"></div>
     </div>
@@ -180,7 +180,7 @@
     <div class="modal">
       <div class="modal-header">
         <div class="modal-title">Custom Scenario Builder</div>
-        <button class="btn warn" onclick="closeModals()">Close</button>
+        <button class="btn warn" data-close>Close</button>
       </div>
       <div id="custom-builder-body"></div>
       <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:10px;">
@@ -194,7 +194,7 @@
     <div class="modal">
       <div class="modal-header">
         <div class="modal-title">Performance Comparison & Data Export</div>
-        <button class="btn warn" onclick="closeModals()">Close</button>
+        <button class="btn warn" data-close>Close</button>
       </div>
       <p style="color:var(--muted);margin-bottom:8px;">Run the same scenario under Fixed and Coordinated modes to compare performance side-by-side.</p>
       <table class="comp-table" id="comp-table"></table>
@@ -214,7 +214,7 @@
     <div class="modal" style="width:min(920px,95vw);">
       <div class="modal-header">
         <div class="modal-title" id="clips-modal-title">4-Side Synchronized Road Clips</div>
-        <button class="btn warn" onclick="closeModals()">Close</button>
+        <button class="btn warn" data-close>Close</button>
       </div>
       <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px;">
         <div><div class="stat-label" style="margin-bottom:3px;">NORTH APPROACH</div><canvas id="clip-cv-north" width="1920" height="1080" style="width:100%;border-radius:6px;border:1px solid var(--border);background:#000;"></canvas></div>
@@ -227,6 +227,7 @@
     </div>
   </div>
 
+  <script src="/js/session.js"></script>
   <script src="/vendor/three.min.js"></script>
   <script src="/js/city.js"></script>
   <script src="/js/vehicles.js"></script>

@@ -25,8 +25,24 @@ import {
 import { mapJunctionIds } from "./corridorBridge.js";
 import { createDefaultCorridor } from "./corridorSchema.js";
 import { shouldAcceptSimFrame } from "./corridorSync.js";
+import { authFetch } from "../../lib/session";
 
 const CorridorMap = lazy(() => import("./CorridorMap.jsx"));
+
+const SIMULATOR = "http://127.0.0.1:8765";
+// The simulator has an origin of its own, so it cannot reach this page. allow-same-origin keeps that origin, which its
+// sign-in needs; it would only be dangerous for an address of this app, and simulatorAddress never returns one (FM-1).
+const SIMULATOR_SANDBOX = "allow-scripts allow-same-origin allow-downloads allow-pointer-lock";
+
+/** The one-time address from the backend if it belongs to the simulator, otherwise the plain address. */
+export function simulatorAddress(url) {
+  try {
+    if (typeof url === "string" && new URL(url).origin === SIMULATOR) return url;
+  } catch {
+    // not an address
+  }
+  return SIMULATOR;
+}
 
 const CONTROL_MODES = [
   { id: "fixed", label: "Fixed" },
@@ -69,7 +85,7 @@ export default function UnifiedCorridorDashboard({
   const fetchDashboardState = useCallback(async () => {
     if (typeof fetch === "undefined" || offlineOnly) return;
     try {
-      const res = await fetch("/api/v1/corridor/dashboard-state", { credentials: "include" });
+      const res = await authFetch("/api/v1/corridor/dashboard-state", { credentials: "include" });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         setErrorMsg(err.detail || `Backend returned HTTP ${res.status}`);
@@ -107,7 +123,7 @@ export default function UnifiedCorridorDashboard({
     setErrorMsg("");
     if (typeof fetch === "undefined") return null;
     try {
-      const res = await fetch(url, {
+      const res = await authFetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -127,6 +143,37 @@ export default function UnifiedCorridorDashboard({
   };
 
   const simConnected = Boolean(dashboardState?.simulator?.connected);
+
+  // The simulator page has its own sign-in; each frame or window gets a one-time address (UF-01)
+  const [simFrameUrl, setSimFrameUrl] = useState("");
+  const getSimUrl = useCallback(async () => {
+    try {
+      const res = await authFetch("/api/simulator/link", { method: "POST" });
+      const data = res.ok ? await res.json() : {};
+      return simulatorAddress(data.url);
+    } catch {
+      return SIMULATOR;
+    }
+  }, []);
+  const frameWanted = show3DView && simConnected && !offlineOnly;
+  useEffect(() => {
+    if (!frameWanted) {
+      setSimFrameUrl("");
+      return undefined;
+    }
+    let active = true;
+    getSimUrl().then((url) => { if (active) setSimFrameUrl(url); });
+    return () => { active = false; };
+  }, [frameWanted, getSimUrl]);
+  const openSimWindow = (event) => {
+    event.preventDefault();
+    const tab = window.open("about:blank", "_blank");
+    getSimUrl().then((url) => {
+      if (!tab) return;
+      tab.opener = null;
+      tab.location.replace(url);
+    });
+  };
   const simState = dashboardState?.simulator?.state || null;
   const simPaused = Boolean(simState?.paused);
   const activeSource = dashboardState?.traffic_input?.active_source || "camera";
@@ -440,7 +487,8 @@ export default function UnifiedCorridorDashboard({
             </div>
             <div className="unified-control-actions">
               <a
-                href={dashboardState?.simulator?.url || "http://127.0.0.1:8765"}
+                href={SIMULATOR}
+                onClick={openSimWindow}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="corridor-pill-btn"
@@ -475,8 +523,9 @@ export default function UnifiedCorridorDashboard({
           {show3DView && (
             simConnected && !offlineOnly ? (
               <iframe
-                src={dashboardState?.simulator?.url || "http://127.0.0.1:8765"}
+                src={simFrameUrl || undefined}
                 title="3D Traffic Simulation Viewport"
+                sandbox={SIMULATOR_SANDBOX}
                 className="unified-3d-iframe"
               />
             ) : (

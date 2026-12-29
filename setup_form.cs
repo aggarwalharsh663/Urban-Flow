@@ -16,7 +16,9 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -88,38 +90,8 @@ namespace UrbanFlowSetup
         private CheckBox chkLaunchNow;
         private TextBox txtInstallPath;
 
+        /// <summary>build_setup_exe.py puts the checksum here. Without it nothing is installed (UF-16).</summary>
         public static string ExpectedPayloadSha256 = "";
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool DeleteFile(string lpFileName);
-
-        public static void UnblockFile(string path)
-        {
-            try
-            {
-                if (File.Exists(path))
-                {
-                    DeleteFile(path + ":Zone.Identifier");
-                }
-            }
-            catch { }
-        }
-
-        public static void UnblockDirectory(string dirPath)
-        {
-            try
-            {
-                if (Directory.Exists(dirPath))
-                {
-                    foreach (string file in Directory.GetFiles(dirPath, "*.*", SearchOption.AllDirectories))
-                    {
-                        UnblockFile(file);
-                    }
-                }
-            }
-            catch { }
-        }
 
         public static bool FixedTimeHexEquals(string a, string b)
         {
@@ -405,67 +377,174 @@ namespace UrbanFlowSetup
             }
         }
 
-        private static void CloseExistingProcesses(string targetDir)
+        /// <summary>
+        /// The full path of a folder in which Urban Flow may be installed: a new or empty one, or one with Urban Flow
+        /// in it. A folder with other files could lose them, so it is refused (UF-16). Nothing is changed here.
+        /// </summary>
+        public static string CheckTarget(string path)
         {
+            if (string.IsNullOrWhiteSpace(path)) throw new IOException("Please choose an installation folder.");
+            path = path.Trim().Trim('"', ' ', '\t');
+            if (path.EndsWith(":")) path += "\\"; // "C:" is the drive, not the current folder on it
+            string target = Path.GetFullPath(path);
+            if (target.StartsWith("\\\\")) throw new IOException("Please choose a folder on this computer, not on the network.");
+            string root = Path.GetPathRoot(target);
+            target = target.TrimEnd('\\');
+            if (target.Length <= root.TrimEnd('\\').Length) throw new IOException("Please choose a folder, not a whole drive.");
+            if (File.Exists(target)) throw new IOException("There is a file with the name of this folder.");
+            if (HasReparsePointInPath(target, target)) throw new IOException("This folder is a link to another one. Please choose the real folder.");
+            if (Directory.Exists(target) && Directory.GetFileSystemEntries(target).Length > 0
+                && !File.Exists(Path.Combine(target, "install.log"))
+                && !File.Exists(Path.Combine(target, "frontend", "electron", "main.cjs")))
+            {
+                throw new IOException("This folder contains other files. Please choose a new or empty folder.");
+            }
+            return target;
+        }
+
+        /// <summary>True if groups to which every user of this computer belongs can change the files.</summary>
+        private static bool OthersCanWrite(string folder)
+        {
+            WellKnownSidType[] everybody = {
+                WellKnownSidType.WorldSid, WellKnownSidType.AuthenticatedUserSid, WellKnownSidType.BuiltinUsersSid,
+                WellKnownSidType.InteractiveSid, WellKnownSidType.LocalSid, WellKnownSidType.NetworkSid,
+                WellKnownSidType.BuiltinGuestsSid, WellKnownSidType.AnonymousSid, WellKnownSidType.AccountDomainUsersSid
+            };
+            const int writing = (int)(FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.Delete
+                | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership)
+                | 0x40000000 | 0x10000000; // GENERIC_WRITE, GENERIC_ALL
+            foreach (FileSystemAccessRule rule in Directory.GetAccessControl(folder, AccessControlSections.Access)
+                .GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                SecurityIdentifier who = (SecurityIdentifier)rule.IdentityReference;
+                if (rule.AccessControlType == AccessControlType.Allow && ((int)rule.FileSystemRights & writing) != 0
+                    && Array.Exists(everybody, who.IsWellKnown))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// A folder directly on a drive, such as C:\Urban Flow, lets every user of the computer change the programs that
+        /// the others start. Then only this user, administrators and Windows keep the right to write (UF-16). A folder
+        /// that is already private, such as the suggested one, is left as it is.
+        /// </summary>
+        private static void KeepOthersFromWriting(string folder)
+        {
+            if (!OthersCanWrite(folder)) return;
+            const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            DirectorySecurity rules = new DirectorySecurity();
+            rules.SetAccessRuleProtection(true, false);
+            foreach (IdentityReference who in new IdentityReference[] {
+                WindowsIdentity.GetCurrent().User, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) })
+            {
+                rules.AddAccessRule(new FileSystemAccessRule(who, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow));
+            }
+            rules.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                FileSystemRights.ReadAndExecute, all, PropagationFlags.None, AccessControlType.Allow));
+            Directory.SetAccessControl(folder, rules);
+            if (OthersCanWrite(folder)) // for example a USB stick, which has no permissions
+                throw new IOException("Every user could change the program in this folder. Please choose a folder on an NTFS drive.");
+        }
+
+        private static bool PayloadIsGenuine(Stream payload)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                string actual = BitConverter.ToString(sha.ComputeHash(payload)).Replace("-", "");
+                payload.Position = 0;
+                return FixedTimeHexEquals(actual, ExpectedPayloadSha256);
+            }
+        }
+
+        /// <summary>
+        /// A complete new file takes the place of the old one, and gets the permissions of the folder. If the old file is
+        /// in use for more than a moment, it stays and the installation fails: old and new code must not be mixed.
+        /// </summary>
+        private static void InstallFile(ZipArchiveEntry entry, string path)
+        {
+            string fresh = path + ".new-" + Guid.NewGuid().ToString("N");
             try
             {
-                string[] procNames = new string[] { "Urban Flow", "electron", "python", "pythonw", "node" };
-                foreach (string name in procNames)
+                entry.ExtractToFile(fresh, false);
+                for (int attempt = 1; ; attempt++)
                 {
-                    foreach (Process p in Process.GetProcessesByName(name))
+                    try
                     {
-                        try
+                        if (File.Exists(path))
                         {
-                            bool shouldKill = false;
-                            try
-                            {
-                                if (name.Equals("Urban Flow", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    shouldKill = true;
-                                }
-                                else if (p.MainModule != null && !string.IsNullOrEmpty(p.MainModule.FileName))
-                                {
-                                    string path = p.MainModule.FileName;
-                                    if (path.IndexOf("Urban Flow", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                        (!string.IsNullOrEmpty(targetDir) && path.StartsWith(targetDir, StringComparison.OrdinalIgnoreCase)))
-                                    {
-                                        shouldKill = true;
-                                    }
-                                }
-                            }
-                            catch
-                            {
-                                if (name.Equals("Urban Flow", StringComparison.OrdinalIgnoreCase))
-                                    shouldKill = true;
-                            }
-
-                            if (shouldKill)
-                            {
-                                try { p.CloseMainWindow(); p.WaitForExit(600); } catch { }
-                                if (!p.HasExited)
-                                {
-                                    p.Kill();
-                                    p.WaitForExit(1000);
-                                }
-                            }
+                            File.SetAttributes(path, FileAttributes.Normal);
+                            File.Delete(path);
                         }
-                        catch { }
+                        File.Move(fresh, path);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!(ex is IOException || ex is UnauthorizedAccessException)) throw;
+                        if (attempt == 4) throw new IOException("This file could not be replaced: " + entry.FullName + ". Please close Urban Flow and try again.", ex);
+                        Thread.Sleep(150 * attempt);
                     }
                 }
             }
-            catch { }
+            finally
+            {
+                try { File.Delete(fresh); } catch { }
+            }
+        }
+
+        /// <summary>The running programs of this installation. Other programs with the same names are not ours (UF-16).</summary>
+        public static List<Process> ProcessesOf(string targetDir)
+        {
+            string folder = Path.GetFullPath(targetDir).TrimEnd('\\') + "\\";
+            List<Process> found = new List<Process>();
+            foreach (string name in new string[] { "Urban Flow", "electron", "python", "pythonw", "node" })
+            {
+                foreach (Process p in Process.GetProcessesByName(name))
+                {
+                    try
+                    {
+                        if (p.MainModule.FileName.StartsWith(folder, StringComparison.OrdinalIgnoreCase)) found.Add(p);
+                    }
+                    catch { } // a program of another user, or it has just ended
+                }
+            }
+            return found;
+        }
+
+        private static void CloseExistingProcesses(string targetDir)
+        {
+            foreach (Process p in ProcessesOf(targetDir))
+            {
+                try
+                {
+                    p.CloseMainWindow();
+                    p.WaitForExit(600);
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                        p.WaitForExit(1000);
+                    }
+                }
+                catch { }
+            }
         }
 
         private void BtnInstall_Click(object sender, EventArgs e)
         {
-            string rawPath = txtInstallPath.Text.Trim().Trim('"', ' ', '\t');
-            if (string.IsNullOrEmpty(rawPath))
+            string targetDir;
+            try
             {
-                MessageBox.Show("Please specify an installation path.", "Invalid Path", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                targetDir = CheckTarget(txtInstallPath.Text);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "Invalid Path", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-
-            string targetDir = Path.GetFullPath(rawPath);
             btnInstall.Enabled = false;
             txtInstallPath.Enabled = false;
             chkDesktopShortcut.Enabled = false;
@@ -528,7 +607,7 @@ namespace UrbanFlowSetup
                             else
                             {
                                 MessageBox.Show(
-                                    "Installation encountered an error.\nPlease check 'install.log' in the installation directory for details.",
+                                    lblStatus.Text + "\n\n'install.log' in the installation folder can contain details.",
                                     "Error",
                                     MessageBoxButtons.OK,
                                     MessageBoxIcon.Error
@@ -546,24 +625,11 @@ namespace UrbanFlowSetup
 
         public static bool PerformInstallationCore(string targetDir, bool createShortcut, bool launch, Action<int, string> progress, bool silent = false)
         {
-            string logFile = Path.Combine(targetDir, "install.log");
+            string logFile = null; // no log in a folder that was refused
             try
             {
-                if (progress != null) progress(0, "Closing existing Urban Flow instances...");
-                CloseExistingProcesses(targetDir);
-                Thread.Sleep(300);
-
-                if (progress != null) progress(2, "Preparing installation directory...");
-                if (!Directory.Exists(targetDir))
-                {
-                    Directory.CreateDirectory(targetDir);
-                }
-
-                try
-                {
-                    File.WriteAllText(logFile, string.Format("[{0}] Starting Urban Flow extraction to: {1}\r\n", DateTime.UtcNow.ToString("o"), targetDir));
-                }
-                catch { }
+                targetDir = CheckTarget(targetDir);
+                if (progress != null) progress(0, "Checking the installer...");
 
                 Assembly asm = Assembly.GetExecutingAssembly();
                 using (Stream zipStream = asm.GetManifestResourceStream("urban_flow_payload.zip"))
@@ -571,6 +637,11 @@ namespace UrbanFlowSetup
                     if (zipStream == null)
                     {
                         throw new FileNotFoundException("Embedded installation payload 'urban_flow_payload.zip' not found in executable.");
+                    }
+
+                    if (!PayloadIsGenuine(zipStream))
+                    {
+                        throw new InvalidDataException("This installer is damaged or was changed. Please download it again.");
                     }
 
                     using (ZipArchive archive = new ZipArchive(zipStream, ZipArchiveMode.Read))
@@ -589,6 +660,27 @@ namespace UrbanFlowSetup
                             }
                         }
 
+                        string log = Path.Combine(targetDir, "install.log");
+                        if (HasReparsePointInPath(log, targetDir)) throw new IOException("install.log is a link to another file.");
+
+                        // Everything is checked. From here on the computer is changed.
+                        if (progress != null) progress(0, "Closing existing Urban Flow instances...");
+                        CloseExistingProcesses(targetDir);
+                        Thread.Sleep(300);
+
+                        if (progress != null) progress(2, "Preparing installation directory...");
+                        bool isNew = !Directory.Exists(targetDir);
+                        Directory.CreateDirectory(targetDir);
+                        KeepOthersFromWriting(targetDir);
+                        if (isNew && Directory.GetFileSystemEntries(targetDir).Length > 0)
+                            throw new IOException("Another program is writing into the installation folder.");
+                        logFile = log;
+                        try
+                        {
+                            File.WriteAllText(logFile, string.Format("[{0}] Starting Urban Flow extraction to: {1}\r\n", DateTime.UtcNow.ToString("o"), targetDir));
+                        }
+                        catch { }
+
                         int total = archive.Entries.Count;
                         int count = 0;
 
@@ -598,7 +690,7 @@ namespace UrbanFlowSetup
                             string fullDestPath;
                             if (!IsSafeZipEntry(entry.FullName, targetDir, out fullDestPath) || HasReparsePointInPath(fullDestPath, targetDir))
                             {
-                                continue;
+                                throw new IOException("The installation folder was changed during the installation: " + entry.FullName);
                             }
 
                             if (string.IsNullOrEmpty(entry.Name))
@@ -612,58 +704,7 @@ namespace UrbanFlowSetup
                                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                                     Directory.CreateDirectory(dir);
 
-                                bool extracted = false;
-                                for (int attempt = 0; attempt < 3; attempt++)
-                                {
-                                    try
-                                    {
-                                        if (File.Exists(fullDestPath))
-                                        {
-                                            try { File.SetAttributes(fullDestPath, FileAttributes.Normal); } catch { }
-                                        }
-                                        entry.ExtractToFile(fullDestPath, true);
-                                        extracted = true;
-                                        break;
-                                    }
-                                    catch (IOException)
-                                    {
-                                        Thread.Sleep(150 * (attempt + 1));
-                                    }
-                                    catch (UnauthorizedAccessException)
-                                    {
-                                        Thread.Sleep(150 * (attempt + 1));
-                                    }
-                                }
-
-                                if (!extracted)
-                                {
-                                    try
-                                    {
-                                        string tmp = fullDestPath + ".tmp." + Guid.NewGuid().ToString("N");
-                                        entry.ExtractToFile(tmp, true);
-                                        if (File.Exists(fullDestPath))
-                                        {
-                                            try { File.Delete(fullDestPath); } catch { }
-                                        }
-                                        File.Move(tmp, fullDestPath);
-                                        extracted = true;
-                                    }
-                                    catch
-                                    {
-                                        if (File.Exists(fullDestPath))
-                                        {
-                                            try
-                                            {
-                                                FileInfo fi = new FileInfo(fullDestPath);
-                                                if (fi.Length == entry.Length)
-                                                    extracted = true;
-                                            }
-                                            catch { }
-                                        }
-                                    }
-                                }
-
-                                UnblockFile(fullDestPath);
+                                InstallFile(entry, fullDestPath);
                             }
 
                             if (count % 100 == 0 || count == total)
@@ -676,8 +717,7 @@ namespace UrbanFlowSetup
                     }
                 }
 
-                if (progress != null) progress(96, "Configuring system security permissions...");
-                UnblockDirectory(targetDir);
+                if (progress != null) progress(96, "Finishing installation...");
 
                 // Conceal internal legal and ownership verification files from default Explorer view
                 try
@@ -724,7 +764,7 @@ namespace UrbanFlowSetup
             {
                 try
                 {
-                    File.AppendAllText(logFile, string.Format("[{0}] ERROR: {1}\r\n{2}\r\n", DateTime.UtcNow.ToString("o"), ex.Message, ex.StackTrace));
+                    if (logFile != null) File.AppendAllText(logFile, string.Format("[{0}] ERROR: {1}\r\n{2}\r\n", DateTime.UtcNow.ToString("o"), ex.Message, ex.StackTrace));
                 }
                 catch { }
                 if (progress != null) progress(-1, "Installation error: " + ex.Message);
@@ -810,8 +850,6 @@ namespace UrbanFlowSetup
                 return false;
             }
 
-            UnblockFile(electronExe);
-
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = electronExe;
             string arguments = "\"" + frontendDir + "\"";
@@ -896,7 +934,9 @@ namespace UrbanFlowSetup
                         iconPath.Replace("'", "''")
                     );
                     string encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
-                    ProcessStartInfo psi = new ProcessStartInfo("powershell", "-NoProfile -NonInteractive -EncodedCommand " + encodedCommand);
+                    ProcessStartInfo psi = new ProcessStartInfo(
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"), // not one next to the installer
+                        "-NoProfile -NonInteractive -EncodedCommand " + encodedCommand);
                     psi.CreateNoWindow = true;
                     psi.UseShellExecute = false;
                     Process p = Process.Start(psi);

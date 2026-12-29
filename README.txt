@@ -1,12 +1,12 @@
 ============================================================
  URBAN FLOW - ADAPTIVE TRAFFIC SIGNAL CONTROL SYSTEM
- Standalone Offline Edition (All AI Models Pre-Installed)
+ Standalone Edition
 ============================================================
 
 HOW TO USE (NO INSTALLATION REQUIRED):
 
 1. Double-click "Run Urban Flow.bat" to start the app immediately.
-   (The window will open with local YOLOv8 models and 4-direction
+   (The window will open with the local YOLOv8 model and 4-direction
     video analysis ready).
 
 2. (Optional) Double-click "Create Desktop Shortcut.bat" to place
@@ -14,10 +14,17 @@ HOW TO USE (NO INSTALLATION REQUIRED):
 
 ------------------------------------------------------------
 Features Included:
-- Complete Python 3.11 Runtime + PyTorch + Ultralytics YOLOv8
-- Pre-loaded models (yolov8n, yolov8s, yolov8m)
-- Default 4-Direction Traffic Video Mode (North, South, East, West)
+- PyTorch + Ultralytics YOLOv8 with their own Python, if the package
+  was built with the folder backend\python. Without it, Python 3.10 or
+  newer must be installed.
+- Included models: urbanflow_india (used first) and yolov8n. Larger models (yolov8s, yolov8m) are used
+  only if the package contains them.
+- 4-Direction Traffic Video Mode (North, South, East, West)
 - Batch Video Selection ("Choose All Clips at Once")
-- Calibrated vehicle tracking & adaptive signal timing
-- 100% Offline (No internet or Python installation needed)
+- Vehicle tracking & adaptive signal timing. Cameras are not calibrated:
+  check the counts before you use a plan.
+- Photos and videos are analysed on this computer, without internet.
+  Only the VIT live simulation loads extras (street and satellite maps,
+  fonts, some effects) from the internet.
+- Prototype. It does not control real traffic lights.
 ============================================================

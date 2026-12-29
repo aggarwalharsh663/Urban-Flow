@@ -9,11 +9,12 @@ REM and irrevocably vest all copyright and intellectual property rights solely i
 REM Starts the Urban Flow backend with the model trained on the TrafficSimulation traffic-light cameras.
 REM This does not change camera_geometry.json or any default setting; close this window and use
 REM run-backend.bat as usual for real camera videos.
+REM The checksum of this model is pinned in security_config.py (UF-17).
+setlocal
 cd /d "%~dp0"
-set "YOLO_MODEL_PATH=%~dp0simulation_model\urbanflow_junction.pt"
-set "CUSTOM_TRUSTED_MODEL_SHA256=ff8c6d1e4657804164d32be88c899688ac21bfb284cbb34341446b59808dd6f5"
-set "URBANFLOW_CAMERA_GEOMETRY=%~dp0simulation_model\camera_geometry_simulation.json"
+set "YOLO_MODEL_PATH=%CD%\simulation_model\urbanflow_junction.pt"
+set "URBANFLOW_CAMERA_GEOMETRY=%CD%\simulation_model\camera_geometry_simulation.json"
 
 set URBANFLOW_ZONE_BORDER_MARGIN=0
 echo Using simulation model: %YOLO_MODEL_PATH%
-call "%~dp0run-backend.bat"
+call ".\run-backend.bat"

@@ -8,7 +8,7 @@ A playable 3D GTA-inspired urban traffic simulation and intelligent signal-contr
 python main/game.py
 ```
 
-The game launches a local server at `http://127.0.0.1:8765` and opens automatically in your browser.
+The game launches a local server at `http://127.0.0.1:8765` and opens automatically in your browser, already signed in. The link works once; `python main/game.py --link` prints another one while the server runs, and `--link --role viewer` prints one that can only watch. Recordings older than 30 days are deleted when a new one is saved; see `SECURITY.md` in the main folder to change this.
 
 ## Controls
 - **WASD**: Move / Pan (Overhead mode)

@@ -15,6 +15,12 @@
 // You can pass additional config via defineConfig({ vite: { ... }, etc... }) if needed.
 import { defineConfig } from "@lovable.dev/vite-tanstack-config";
 
+// The proxy below adds the token of the backend, so it may only send to this computer (UF-21)
+const BACKEND = process.env.VITE_BACKEND_URL || "http://127.0.0.1:8000";
+if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(BACKEND).hostname)) {
+  throw new Error("VITE_BACKEND_URL must be an address of this computer.");
+}
+
 export default defineConfig({
   tanstackStart: {
     // Redirect TanStack Start's bundled server entry to src/server.ts (our SSR error wrapper).
@@ -29,24 +35,24 @@ export default defineConfig({
       // Proxy API and upload calls in local dev mode so the token is attached server-side (V-01 Option A)
       proxy: {
         "/api": {
-          target: process.env.VITE_BACKEND_URL || "http://127.0.0.1:8000",
+          target: BACKEND,
           changeOrigin: true,
           configure: (proxy) => {
             proxy.on("proxyReq", (proxyReq) => {
-              const devToken = process.env.URBAN_FLOW_DEV_TOKEN || process.env.VITE_API_TOKEN;
+              const devToken = process.env.URBAN_FLOW_DEV_TOKEN;
               if (devToken && !proxyReq.getHeader("X-API-Token")) {
                 proxyReq.setHeader("X-API-Token", devToken);
               }
             });
           },
         },
-        "/vit-sim": { target: process.env.VITE_BACKEND_URL || "http://127.0.0.1:8000", changeOrigin: true },
+        "/vit-sim": { target: BACKEND, changeOrigin: true },
         "/uploads": {
-          target: process.env.VITE_BACKEND_URL || "http://127.0.0.1:8000",
+          target: BACKEND,
           changeOrigin: true,
           configure: (proxy) => {
             proxy.on("proxyReq", (proxyReq) => {
-              const devToken = process.env.URBAN_FLOW_DEV_TOKEN || process.env.VITE_API_TOKEN;
+              const devToken = process.env.URBAN_FLOW_DEV_TOKEN;
               if (devToken && !proxyReq.getHeader("X-API-Token")) {
                 proxyReq.setHeader("X-API-Token", devToken);
               }

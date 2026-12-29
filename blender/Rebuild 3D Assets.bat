@@ -1,10 +1,16 @@
 @echo off
-rem Rebuilds every 3D asset of the VIT simulation. Takes about 3 minutes.
+rem Rebuilds every 3D asset of the VIT simulation. Takes about 6 minutes.
 rem Manual edits saved in the .blend files are overwritten: change the .py files instead.
 setlocal
 set "B="
 for /f "delims=" %%D in ('dir /b /ad /on "%ProgramFiles%\Blender Foundation\Blender *" 2^>nul') do if exist "%ProgramFiles%\Blender Foundation\%%D\blender.exe" set "B=%ProgramFiles%\Blender Foundation\%%D\blender.exe"
 if not defined B (echo Blender was not found. Install it free from https://www.blender.org/download/ and try again.& pause & exit /b 1)
+if "%~1"=="--no-pause" goto build
+echo This makes all models and pictures again. The .blend files in this folder are replaced,
+echo and changes you made in them by hand are lost. Copy such files somewhere else first.
+choice /c YN /n /m "Continue? [Y/N] "
+if not "%errorlevel%"=="1" exit /b 1
+:build
 set "OUT=%~dp0..\vit_sim\assets"
 for %%K in (grid pier amen shop paver noise) do (echo Rendering %%K... & "%B%" -b --factory-startup -P "%~dp0build_surfaces.py" -- "%OUT%" %%K | findstr /b "WROTE")
 echo Rendering rain, splashes and lens drops...

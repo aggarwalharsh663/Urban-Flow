@@ -17,7 +17,7 @@ import unittest
 from http.server import ThreadingHTTPServer
 
 UF_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SIM_DIR = r"C:\Users\HARSH AGGARWAL\OneDrive\Desktop\TrafficSimulation\TrafficSimulation"
+SIM_DIR = os.path.join(os.path.dirname(UF_BACKEND_DIR), "simulator")
 
 if UF_BACKEND_DIR not in sys.path:
     sys.path.insert(0, UF_BACKEND_DIR)

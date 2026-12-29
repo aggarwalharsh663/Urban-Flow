@@ -8,6 +8,7 @@ import json
 
 import cv2
 import numpy as np
+import pytest
 
 from services import video_tracker
 from services.stop_line import detect_stop_line, point_in_zone, resolve_counting_zone, zone_from_stop_line
@@ -137,3 +138,27 @@ def test_sample_camera_config_is_valid():
         if d in raw and raw[d].get("approach_zone"):
             zone = raw[d]["approach_zone"]
             assert len(zone) >= 3 and all(0 <= x <= 1 and 0 <= y <= 1 for x, y in zone)
+
+
+@pytest.mark.parametrize("length, searched", [(40, 16), (5, 5)])
+def test_the_whole_clip_is_searched_for_the_crossing(monkeypatch, tmp_path, length, searched):
+    """Traffic hides the crossing in some pictures, so 16 from the whole clip are searched, not only 6."""
+    class Found(Exception):
+        pass
+
+    def stop(_geometry, frames, *_size):
+        raise Found([int(f.mean()) for f in frames])
+
+    clip = tmp_path / "clip.avi"
+    writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10 if length > 20 else 2, (640, 360))
+    for i in range(length):
+        writer.write(np.full((360, 640, 3), 20 + 5 * i, np.uint8))
+    writer.release()
+    monkeypatch.setattr(video_tracker, "_get_model", lambda: None)
+    monkeypatch.setattr(video_tracker, "resolve_counting_zone", stop)
+    geometry = video_tracker.CameraGeometry(approach_zone=None, auto_detect_stop_line=True)
+    with pytest.raises(Found) as found:
+        video_tracker.analyse_directional_video_clip(clip, "North", tmp_path, geometry=geometry)
+    shades = found.value.args[0]
+    assert len(shades) == searched and shades == sorted(shades)
+    assert shades[0] < 25 and shades[-1] > 20 + 5 * (length - 1) - 5, "not from the whole clip"

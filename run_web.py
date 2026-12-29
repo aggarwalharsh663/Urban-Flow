@@ -7,7 +7,6 @@
 
 import os
 import sys
-import time
 import threading
 import webbrowser
 from pathlib import Path
@@ -18,10 +17,21 @@ sys.path.insert(0, str(BACKEND_DIR))
 os.chdir(str(BACKEND_DIR))
 
 def launch_browser():
-    time.sleep(1.2)
-    webbrowser.open("http://127.0.0.1:8000/")
+    from session_auth import login_url  # one-time sign-in address (UF-01)
+
+    webbrowser.open(login_url("http://127.0.0.1:8000"))
 
 if __name__ == "__main__":
     import uvicorn
-    threading.Thread(target=launch_browser, daemon=True).start()
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, log_level="info")
+
+    class Server(uvicorn.Server):
+        """Opens the browser only when this server has the port. Another program there must not get the code (UF-17)."""
+
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                threading.Thread(target=launch_browser, daemon=True).start()
+
+    server = Server(uvicorn.Config("main:app", host="127.0.0.1", port=8000, log_level="info", proxy_headers=False))  # see UF-09 in SECURITY.md
+    server.run()
+    sys.exit(0 if server.started else 3)

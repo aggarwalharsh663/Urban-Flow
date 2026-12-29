@@ -1,4 +1,6 @@
 @echo off
+rem Urban Flow - Adaptive Traffic Signal System
+rem Copyright (c) 2026 Urban Flow. All rights reserved.
 cd /d "%~dp0"
 netstat -ano | findstr ":8080 " | findstr "LISTENING" >nul 2>nul
 if %errorlevel%==0 (
@@ -7,14 +9,14 @@ if %errorlevel%==0 (
 )
 where py >nul 2>nul
 if %errorlevel%==0 (
-    start "VIT Campus Sim Server" /min py -m http.server 8080
+    start "VIT Campus Sim Server" /min py -m http.server 8080 --bind 127.0.0.1
     timeout /t 1 /nobreak >nul
     start "" "http://localhost:8080/"
     exit /b 0
 )
 where python >nul 2>nul
 if %errorlevel%==0 (
-    start "VIT Campus Sim Server" /min python -m http.server 8080
+    start "VIT Campus Sim Server" /min python -m http.server 8080 --bind 127.0.0.1
     timeout /t 1 /nobreak >nul
     start "" "http://localhost:8080/"
     exit /b 0

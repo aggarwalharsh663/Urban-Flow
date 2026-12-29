@@ -303,17 +303,21 @@ class FourCamClipRecorder {
       if (res.urls) {
         for (const [side, dlUrl] of Object.entries(res.urls)) {
           if (linksBySide[side]) {
-            linksBySide[side].href = dlUrl;
+            // The file needs the signed-in session, which a plain link cannot send
+            const file = await simFetch(dlUrl).catch(() => null);
+            if (!file || !file.ok) continue;
+            linksBySide[side].href = URL.createObjectURL(await file.blob());
             linksBySide[side].download = `${side}.mp4`;
             linksBySide[side].textContent = `⬇ Download ${side.toUpperCase()}.mp4`;
           }
         }
       }
       document.getElementById("clips-status").textContent =
-        `Saved north.mp4, south.mp4, east.mp4, west.mp4 & telemetry.json to: ${res.folder}`;
+        `Saved ${res.files.join(", ")} in simulator/data/clips/${res.clip_name}`;
       showToast("4-side police speed-cam MP4 clips saved!");
     } else {
-      document.getElementById("clips-status").textContent = "Error saving clips to server (download buttons above still work).";
+      document.getElementById("clips-status").textContent =
+        `Not saved on the server: ${res.msg || "unknown error"} (download buttons above still work).`;
     }
   }
 }

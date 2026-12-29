@@ -6,19 +6,19 @@ REM Any additions, modifications, or contributed files to this project automatic
 REM and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 cd /d "%~dp0"
 
 echo ============================================================
 echo  Urban Flow - Starting System
 echo ============================================================
 
-REM 1. Identify Python Runtime
+REM 1. Identify Python Runtime (relative to the backend folder, so that no folder name gets into a command, UF-17)
 set "VENV_PYTHON="
 if exist "%~dp0backend\python\python.exe" (
-    set "VENV_PYTHON=%~dp0backend\python\python.exe"
+    set "VENV_PYTHON=python\python.exe"
 ) else if exist "%~dp0backend\.venv\Scripts\python.exe" (
-    set "VENV_PYTHON=%~dp0backend\.venv\Scripts\python.exe"
+    set "VENV_PYTHON=.venv\Scripts\python.exe"
 ) else (
     where python.exe >nul 2>nul
     if not errorlevel 1 (
@@ -27,7 +27,7 @@ if exist "%~dp0backend\python\python.exe" (
             python -m venv "%~dp0backend\.venv"
         )
         if exist "%~dp0backend\.venv\Scripts\python.exe" (
-            set "VENV_PYTHON=%~dp0backend\.venv\Scripts\python.exe"
+            set "VENV_PYTHON=.venv\Scripts\python.exe"
         )
     )
 )
@@ -38,6 +38,8 @@ if errorlevel 1 (
     echo [INFO] System Node.js not detected in PATH.
     if exist "%~dp0frontend\node_modules\electron\dist\electron.exe" (
         echo [START] Launching Urban Flow Desktop Application...
+        set "ELECTRON_RUN_AS_NODE="
+        set "NODE_OPTIONS="
         start "" "%~dp0frontend\node_modules\electron\dist\electron.exe" "%~dp0frontend"
         exit /b 0
     )
@@ -67,11 +69,11 @@ if not exist "%~dp0frontend\node_modules" (
 
 REM Launch Backend (R2: Secrets retrieved from DPAPI encrypted token file at rest; never passed on command line)
 echo [START] Launching backend at http://127.0.0.1:8000
-start "Urban Flow - Backend" /D "%~dp0backend" cmd /k ""!VENV_PYTHON!" -m uvicorn main:app --host 127.0.0.1 --port 8000"
+start "Urban Flow - Backend" /D "%~dp0backend" cmd /k "%VENV_PYTHON% -m uvicorn main:app --host 127.0.0.1 --port 8000 --no-proxy-headers"
 
 REM Launch Frontend (U-01: Provisions dev token via run-frontend.bat to avoid exposing secrets on command line)
 echo [START] Launching frontend at http://127.0.0.1:5174
-start "Urban Flow - Frontend" /D "%~dp0frontend" cmd /k "run-frontend.bat"
+start "Urban Flow - Frontend" /D "%~dp0frontend" cmd /k ".\run-frontend.bat"
 
 echo.
 echo ============================================================

@@ -11,50 +11,52 @@ import argparse
 import base64
 import binascii
 from collections import defaultdict, deque
-import datetime
 import hmac
 import json
-import math
+import logging
 import mimetypes
 import os
-import re
-import shutil
-import subprocess
 import sys
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable, NamedTuple, Optional
 from urllib.parse import parse_qs, urlparse
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from simulation import api_schemas as schemas
+from simulation.clip_store import ClipError, ClipStore
 from simulation.simulator import TrafficSimulator
 from simulation.bridge_contracts import (
     SCHEMA_VERSION,
+    SIM_PAGE_ROLES,
+    create_sim_login_code,
     get_or_create_bridge_token,
     is_valid_bridge_token,
 )
 from simulation.scenario_manager import SCENARIOS
+from simulation.web_session import SimSessions
 
 BRIDGE_TOKEN = get_or_create_bridge_token()
+SESSIONS = SimSessions()
 from traffic.vehicle import TurnIntent
 from sumo.sumo_connector import SumoConnector
 
 WEB_DIR = os.path.join(ROOT_DIR, "web")
-DATA_DIR = os.path.join(ROOT_DIR, "data")
+DATA_DIR = os.path.abspath(os.getenv("URBANFLOW_SIM_DATA_DIR", "").strip() or os.path.join(ROOT_DIR, "data"))
 
 SIM = TrafficSimulator(DATA_DIR)
 SUMO = SumoConnector(os.path.join(DATA_DIR, "sumo"))
+CLIPS = ClipStore(DATA_DIR)
+LOGGER = logging.getLogger("urban_flow.simulator")
 
 MAX_JSON_BYTES = 64 * 1024
 MAX_CLIP_JSON_BYTES = 100 * 1024 * 1024
 MAX_SINGLE_CLIP_BYTES = 30 * 1024 * 1024
-ALLOWED_APPROACHES = {"NORTH", "SOUTH", "EAST", "WEST"}
-ALLOWED_EMERGENCY_SUBTYPES = {"Ambulance", "Fire Truck", "Police"}
-ALLOWED_TURNS = {"STRAIGHT", "LEFT", "RIGHT"}
 
 
 class _RateLimiter:
@@ -94,6 +96,11 @@ def _sim_loop() -> None:
             time.sleep(sleep_t)
 
 
+# The page uses only its own files, and nothing from the internet (FM-1)
+PAGE_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "media-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+)
 APPROVED_FRAME_ANCESTORS = (
     "'self' "
     "http://127.0.0.1:8000 http://localhost:8000 "
@@ -102,580 +109,537 @@ APPROVED_FRAME_ANCESTORS = (
 )
 
 
+# --- Access rules -----------------------------------------------------------
+# Roles and their rights. Pages get a role through a signed one-time link; the Urban Flow backend uses the bridge token.
+VIEW, CONTROL, FILES, BRIDGE = "view", "control", "files", "bridge"
+ROLE_RIGHTS = {
+    "viewer": frozenset({VIEW}),
+    "operator": frozenset({VIEW, CONTROL, FILES}),
+    "backend": frozenset({VIEW, CONTROL, BRIDGE}),
+}
+PUBLIC, SIGNED_IN = "public", "signed-in"
+MAX_CLIP_BASE64 = MAX_SINGLE_CLIP_BYTES * 4 // 3 + 200
+
+
+class Endpoint(NamedTuple):
+    """One line per endpoint. What is not listed in ENDPOINTS does not exist, so nothing can be forgotten."""
+    handler: str
+    right: str
+    schema: Callable = schemas.EMPTY
+    max_bytes: int = MAX_JSON_BYTES
+    heavy: bool = False
+
+
+ENDPOINTS: dict[tuple[str, str], Endpoint] = {
+    # read only
+    ("GET", "/api/state"): Endpoint("_api_state", VIEW),
+    ("GET", "/api/scenarios"): Endpoint("_api_scenarios", VIEW),
+    ("GET", "/api/sumo_status"): Endpoint("_api_sumo_status", VIEW),
+    # change the simulation
+    ("POST", "/api/scenario"): Endpoint("_api_scenario", CONTROL, schemas.SCENARIO),
+    ("POST", "/api/signal_mode"): Endpoint("_api_signal_mode", CONTROL, schemas.SIGNAL_MODE),
+    ("POST", "/api/signal_manual"): Endpoint("_api_signal_manual", CONTROL, schemas.SIGNAL_MANUAL),
+    ("POST", "/api/generator"): Endpoint("_api_generator", CONTROL, schemas.GENERATOR),
+    ("POST", "/api/corridor"): Endpoint("_api_corridor", CONTROL, schemas.CORRIDOR),
+    ("POST", "/api/select_junction"): Endpoint("_api_select_junction", CONTROL, schemas.SELECT_JUNCTION),
+    ("POST", "/api/spawn_emergency"): Endpoint("_api_spawn_emergency", CONTROL, schemas.SPAWN_EMERGENCY),
+    ("POST", "/api/sim_control"): Endpoint("_api_sim_control", CONTROL, schemas.SIM_CONTROL),
+    # read or write files
+    ("GET", "/api/clip_download"): Endpoint("_api_clip_download", FILES),
+    ("POST", "/api/save_clips"): Endpoint("_api_save_clips", FILES, schemas.clips(MAX_CLIP_BASE64), MAX_CLIP_JSON_BYTES, True),
+    ("POST", "/api/export"): Endpoint("_api_export", FILES, heavy=True),
+    ("POST", "/api/sumo_generate"): Endpoint("_api_sumo_generate", FILES, heavy=True),
+    # Urban Flow backend only
+    ("GET", "/api/v1/bridge/health"): Endpoint("_bridge_health", BRIDGE),
+    ("GET", "/api/v1/bridge/junctions"): Endpoint("_bridge_junctions", BRIDGE),
+    ("GET", "/api/v1/bridge/metrics"): Endpoint("_bridge_metrics", BRIDGE),
+    ("POST", "/api/v1/bridge/signal-decision"): Endpoint("_bridge_signal_decision", BRIDGE, schemas.BRIDGE_MESSAGE),
+    ("POST", "/api/v1/bridge/platoon"): Endpoint("_bridge_platoon", BRIDGE, schemas.BRIDGE_MESSAGE),
+    ("POST", "/api/v1/bridge/emergency"): Endpoint("_bridge_emergency", BRIDGE, schemas.BRIDGE_MESSAGE),
+    ("POST", "/api/v1/bridge/control"): Endpoint("_bridge_control", BRIDGE, schemas.BRIDGE_MESSAGE),
+    # sessions
+    ("POST", "/api/session/login"): Endpoint("_session_login", PUBLIC, schemas.LOGIN, 1024),
+    ("POST", "/api/session/logout"): Endpoint("_session_logout", SIGNED_IN),
+}
+
+ERROR_CODES = {
+    400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: "not_found", 405: "method_not_allowed", 409: "conflict",
+    413: "too_large", 422: "rejected", 429: "too_many_requests", 500: "internal_error", 503: "unavailable", 507: "storage_full",
+}
+STATIC_TYPES = {".html", ".js", ".css", ".png", ".jpg", ".svg", ".ico", ".json", ".woff2", ".glb", ".mp3"}
+MAX_CONNECTIONS = 64
+CLIP_UPLOADS = threading.Semaphore(1)  # one recording is up to 100 MB in memory
+
+
+class ApiError(Exception):
+    """An answer for the caller. The message must never contain paths, secrets or received values."""
+
+    def __init__(self, status: int, message: str, code: str = "") -> None:
+        super().__init__(message)
+        self.status, self.message, self.code = status, message, code or ERROR_CODES.get(status, "error")
+
+
 class GameHandler(BaseHTTPRequestHandler):
+    server_version = "UrbanFlow"
+    sys_version = ""
+    timeout = 60  # a stalled connection cannot hold a thread for ever
+
     def log_message(self, format: str, *args) -> None:
         pass  # Keep console clean
 
     def _client_ip(self) -> str:
         return self.client_address[0] if self.client_address else "127.0.0.1"
 
+    # -- answers ------------------------------------------------------------
     def _send_security_headers(self, allow_local_frame: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         if allow_local_frame:
-            self.send_header("Content-Security-Policy", f"frame-ancestors {APPROVED_FRAME_ANCESTORS}")
+            self.send_header("Content-Security-Policy", f"{PAGE_POLICY}; frame-ancestors {APPROVED_FRAME_ANCESTORS}")
         else:
             self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
 
-    def _send_json(self, data: dict, status: int = 200) -> None:
-        body = json.dumps(data).encode("utf-8")
+    def _send_bytes(self, body: bytes, content_type: str, status: int = 200, extra: Optional[dict] = None, frame: bool = False) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self._send_security_headers()
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self._send_security_headers(allow_local_frame=frame)
         self.end_headers()
         self.wfile.write(body)
 
-    def _check_rate_limit(self, bucket: str, limit: int, window_sec: float) -> bool:
-        if not RATE_LIMITER.allow(self._client_ip(), bucket, limit, window_sec):
-            self._send_json({"ok": False, "msg": "Rate limit exceeded"}, 429)
-            return False
-        return True
+    def _send_json(self, data: dict, status: int = 200) -> None:
+        if status >= 400:  # every error has the same three fields
+            data = {**data, "ok": False, "error": data.get("error") or ERROR_CODES.get(status, "error"), "msg": data.get("msg") or "The request was refused"}
+        self._send_bytes(json.dumps(data).encode("utf-8"), "application/json", status)
 
-    def _is_same_origin(self) -> bool:
+    def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
+        """Also used by the base class, for example for unknown methods: same format, no internals."""
+        status = 405 if code == 501 else code
+        self.close_connection = True
+        self._send_json({"msg": {404: "Not found", 405: "Method not allowed"}.get(status, "Invalid request")}, status)
+
+    # -- who is calling -----------------------------------------------------
+    def _allowed_hosts(self) -> set[str]:
+        port = self.server.server_address[1]
+        extra = os.getenv("URBANFLOW_SIM_ALLOWED_HOSTS", "")
+        return {f"127.0.0.1:{port}", f"localhost:{port}"} | {h.strip().lower() for h in extra.split(",") if h.strip()}
+
+    def _check_host_and_origin(self) -> None:
+        """Keeps foreign web pages out. This is never a proof of identity: any program can send these headers."""
+        hosts = self._allowed_hosts()
+        if (self.headers.get("Host") or "").strip().lower() not in hosts:
+            raise ApiError(400, "Invalid Host header")
         origin = self.headers.get("Origin")
-        if origin:
-            host = urlparse(origin).hostname
-            return host in ("127.0.0.1", "localhost")
-        referer = self.headers.get("Referer")
-        if referer:
-            host = urlparse(referer).hostname
-            return host in ("127.0.0.1", "localhost")
-        return True
+        if self.command != "GET" and origin and origin.strip().lower() not in {f"http://{h}" for h in hosts}:
+            raise ApiError(403, "Cross-origin request forbidden")
 
-    def _verify_bridge_auth(self) -> bool:
-        if self._client_ip() not in ("127.0.0.1", "::1"):
-            self._send_json({"ok": False, "msg": "Localhost-only bridge access"}, 403)
-            return False
-        if not self._is_same_origin():
-            self._send_json({"ok": False, "msg": "Cross-origin bridge request forbidden"}, 403)
-            return False
-        expected = BRIDGE_TOKEN
-        if not is_valid_bridge_token(expected):
-            # Fail closed if server token is missing or corrupted
-            self._send_json({"ok": False, "msg": "Bridge authentication unavailable (fail-closed)"}, 503)
-            return False
+    def _role(self) -> Optional[str]:
+        """The role proven by a session or by the bridge token, or None."""
+        role = SESSIONS.role(self.headers.get("X-UF-Sim-Session"))
+        if role:
+            return role
         provided = self.headers.get("X-UrbanFlow-Bridge-Token", "").strip()
         if not provided:
             auth = self.headers.get("Authorization", "")
             if auth.startswith("Bearer "):
                 provided = auth[7:].strip()
-        if not is_valid_bridge_token(provided) or not hmac.compare_digest(provided, expected):
-            self._send_json({"ok": False, "msg": "Unauthorized: valid bridge token required"}, 401)
-            return False
-        return True
+        if is_valid_bridge_token(provided) and is_valid_bridge_token(BRIDGE_TOKEN) and hmac.compare_digest(provided, BRIDGE_TOKEN):
+            return "backend"
+        return None
 
-    def _read_json(self, max_bytes: int = MAX_JSON_BYTES) -> tuple[dict | None, int, str]:
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-        except (TypeError, ValueError):
-            return None, 400, "Invalid Content-Length"
-        if length < 0:
-            return None, 400, "Invalid Content-Length"
+    def _authorize(self, endpoint: Optional[Endpoint]) -> str:
+        """Returns the caller's name for rate limits. Raises before any endpoint code or body is touched."""
+        if endpoint and endpoint.right == PUBLIC:
+            return "public"
+        if endpoint and endpoint.right == BRIDGE and not is_valid_bridge_token(BRIDGE_TOKEN):
+            raise ApiError(503, "Bridge authentication unavailable")  # fail closed
+        role = self._role()
+        if role is None:
+            self._limit("auth-failed", 30, 5.0)  # only failures count, so nobody can lock out a signed-in user (UF-09)
+            LOGGER.warning("Refused %s request without valid credentials", self.command)
+            raise ApiError(401, "Please sign in")  # the same answer for unknown addresses, so strangers cannot explore
+        self._known_caller = True
+        if endpoint is None:
+            raise ApiError(404, "Not found")
+        if endpoint.right != SIGNED_IN and endpoint.right not in ROLE_RIGHTS[role]:
+            raise ApiError(403, "Your role does not allow this")
+        return role
+
+    def _limit(self, bucket: str, count: int, window: float) -> None:
+        if not RATE_LIMITER.allow(self._client_ip(), bucket, count, window):
+            raise ApiError(429, "Too many requests")
+
+    # -- requests -----------------------------------------------------------
+    def _content_length(self) -> int:
+        raw = self.headers.get("Content-Length", "0").strip()
+        if self.headers.get("Transfer-Encoding") or not raw.isascii() or not raw.isdigit() or len(raw) > 12:
+            raise ApiError(400, "Invalid Content-Length")
+        return int(raw)
+
+    def _read_json(self, max_bytes: int) -> dict:
+        length = self._content_length()
         if length > max_bytes:
-            return None, 413, "Payload too large"
+            raise ApiError(413, "Payload too large")
+        self._body_taken = True
         if length == 0:
-            return {}, 200, ""
-        raw = self.rfile.read(length)
+            return {}
+
+        def no_constants(_name: str) -> None:
+            raise ValueError("NaN and Infinity are not valid JSON")
+
         try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return None, 400, "Invalid JSON payload"
+            data = json.loads(self.rfile.read(length).decode("utf-8"), parse_constant=no_constants, parse_int=schemas.json_int)
+        except (ValueError, RecursionError):
+            raise ApiError(400, "Invalid JSON payload") from None
         if not isinstance(data, dict):
-            return None, 400, "JSON body must be an object"
-        return data, 200, ""
+            raise ApiError(400, "JSON body must be an object")
+        return data
 
-    def do_GET(self) -> None:
-        if not self._check_rate_limit("get", 120, 1.0):
-            return
-        parsed = urlparse(self.path)
-        path = parsed.path
-
-        if path == "/api/state":
-            raw = SIM.cached_state_json
-            if len(raw) > 2:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                self._send_security_headers()
-                self.end_headers()
-                self.wfile.write(raw)
+    def _dispatch(self) -> None:
+        self._body_taken = self._known_caller = False
+        try:
+            self._check_host_and_origin()
+            parsed = urlparse(self.path)
+            if self.command == "GET" and not parsed.path.lower().startswith("/api"):
+                self._limit("page", 120, 1.0)
+                self._serve_page(parsed.path)
                 return
-            self._send_json(SIM.get_state())
-            return
-        if path == "/api/scenarios":
-            self._send_json({"scenarios": SCENARIOS})
-            return
-        if path == "/api/sumo_status":
-            self._send_json({
-                "available": SUMO.is_available(),
-                "sumo_bin": SUMO.sumo_bin,
-                "connected": SUMO.connected,
-            })
-            return
-
-        if path == "/api/v1/bridge/health":
-            if not self._verify_bridge_auth():
+            endpoint = ENDPOINTS.get((self.command, parsed.path))
+            role = self._authorize(endpoint)
+            if self.command == "GET":
+                self._limit(f"get:{role}", 120, 1.0)
+                self._query = parsed.query
+                getattr(self, endpoint.handler)({})
                 return
-            with SIM.lock:
-                self._send_json({
-                    "ok": True,
-                    "schema_version": SCHEMA_VERSION,
-                    "sim_time": round(SIM.sim_time, 2),
-                    "paused": SIM.paused,
-                    "signal_mode": SIM.signal_mode,
-                    "num_junctions": len(SIM.intersections),
-                })
-            return
+            if endpoint.heavy:
+                self._limit(f"heavy:{role}", 4, 10.0)
+            elif role != "public":
+                self._limit(f"post:{role}", 30, 5.0)
+            if endpoint.max_bytes > MAX_JSON_BYTES and not CLIP_UPLOADS.acquire(blocking=False):
+                raise ApiError(503, "Another recording is being saved. Try again in a moment.")
+            try:
+                body = endpoint.schema(self._read_json(endpoint.max_bytes), "Request")
+                getattr(self, endpoint.handler)(body)
+            finally:
+                if endpoint.max_bytes > MAX_JSON_BYTES:
+                    CLIP_UPLOADS.release()
+        except schemas.SchemaError as exc:
+            self._refuse(ApiError(400, str(exc)))
+        except (ApiError, ClipError) as exc:
+            self._refuse(exc)
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        except Exception:
+            LOGGER.exception("Unexpected error in the simulator API")
+            self._refuse(ApiError(500, "Internal error"))
 
-        if path == "/api/v1/bridge/junctions":
-            if not self._verify_bridge_auth():
-                return
-            self._send_json({
-                "ok": True,
-                "schema_version": SCHEMA_VERSION,
-                "junctions": SIM.get_junction_states_v1(),
-            })
-            return
+    def _refuse(self, error) -> None:
+        # Take in what the client is still sending, otherwise Windows can cut the connection before the client
+        # sees the reason. Strangers get this only for small requests; nothing is kept in memory.
+        try:
+            left = 0 if self._body_taken else self._content_length()
+            left = min(left, 2 * MAX_CLIP_JSON_BYTES if self._known_caller else MAX_JSON_BYTES)
+            self.connection.settimeout(0.5)
+            deadline = time.monotonic() + 15
+            while left > 0 and time.monotonic() < deadline:
+                chunk = self.rfile.read1(min(left, 1024 * 1024))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except (ApiError, OSError, ValueError):
+            pass
+        finally:
+            self.connection.settimeout(self.timeout)
+        self.close_connection = True
+        try:
+            self._send_json({"error": error.code, "msg": error.message}, error.status)
+        except OSError:
+            pass
 
-        if path == "/api/v1/bridge/metrics":
-            if not self._verify_bridge_auth():
-                return
-            with SIM.lock:
-                self._send_json({
-                    "ok": True,
-                    "schema_version": SCHEMA_VERSION,
-                    "metrics": SIM.last_summary,
-                })
-            return
+    do_GET = _dispatch
+    do_POST = _dispatch
 
-        if path == "/api/clip_download":
-            qs = parse_qs(parsed.query)
-            clip_name = (qs.get("clip") or [""])[0]
-            fname = (qs.get("file") or [""])[0]
-            if not re.fullmatch(r"clip_\d{8}_\d{6}", clip_name) or fname not in {"north.mp4", "south.mp4", "east.mp4", "west.mp4"}:
-                self.send_error(400, "Invalid clip request")
-                return
-            clips_root = os.path.normpath(os.path.join(DATA_DIR, "clips"))
-            fpath = os.path.normpath(os.path.join(clips_root, clip_name, fname))
-            if os.path.commonpath([clips_root, fpath]) != clips_root or not os.path.isfile(fpath):
-                self.send_error(404, "Clip not found")
-                return
-            with open(fpath, "rb") as f:
-                data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self._send_security_headers()
-            self.end_headers()
-            self.wfile.write(data)
-            return
-
-        # Static file serving
-        if path == "/":
-            path = "/index.html"
-        rel = path.lstrip("/").replace("/", os.sep)
-        full_path = os.path.normpath(os.path.join(WEB_DIR, rel))
-        if os.path.commonpath([WEB_DIR, full_path]) != WEB_DIR or not os.path.isfile(full_path):
-            self.send_error(404, "Not Found")
-            return
-
-        ctype, _ = mimetypes.guess_type(full_path)
+    # -- page files -----------------------------------------------------------
+    def _serve_page(self, path: str) -> None:
+        relative = "index.html" if path == "/" else path.lstrip("/")
+        root = os.path.realpath(WEB_DIR)
+        full_path = os.path.realpath(os.path.join(root, relative)) if "\0" not in relative and ":" not in relative else ""
+        extension = os.path.splitext(full_path)[1].lower()
+        if not full_path.startswith(root + os.sep) or extension not in STATIC_TYPES or not os.path.isfile(full_path):
+            raise ApiError(404, "Not found")
         with open(full_path, "rb") as f:
             data = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype or "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self._send_security_headers(allow_local_frame=full_path.endswith(".html"))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_bytes(data, mimetypes.guess_type(full_path)[0] or "application/octet-stream", frame=extension == ".html")
 
-    def do_POST(self) -> None:
-        if not self._is_same_origin():
-            self._send_json({"ok": False, "msg": "Cross-origin POST forbidden"}, 403)
-            return
+    # -- sessions -------------------------------------------------------------
+    def _session_login(self, body: dict) -> None:
+        session = SESSIONS.login(body["code"], BRIDGE_TOKEN)
+        if session is None:
+            self._limit("login-failed", 20, 60.0)  # genuine codes are never held up by somebody else's attempts
+            raise ApiError(401, "This sign-in link has expired or was already used")
+        self._send_json({"ok": True, "session": session, "role": SESSIONS.role(session)})
 
-        parsed = urlparse(self.path)
-        path = parsed.path
-        is_heavy = path in ("/api/save_clips", "/api/export", "/api/sumo_generate")
-        if is_heavy:
-            if not self._check_rate_limit("post_heavy", 4, 10.0):
-                return
-        elif not self._check_rate_limit("post", 30, 5.0):
-            return
+    def _session_logout(self, body: dict) -> None:
+        SESSIONS.logout(self.headers.get("X-UF-Sim-Session"))
+        self._send_json({"ok": True})
 
-        max_len = MAX_CLIP_JSON_BYTES if path == "/api/save_clips" else MAX_JSON_BYTES
-        body, err_status, err_msg = self._read_json(max_bytes=max_len)
-        if body is None:
-            self._send_json({"ok": False, "msg": err_msg}, err_status)
-            return
+    # -- read only --------------------------------------------------------------
+    def _api_state(self, body: dict) -> None:
+        raw = SIM.cached_state_json
+        if len(raw) > 2:
+            self._send_bytes(raw, "application/json")
+        else:
+            self._send_json(SIM.get_state())
 
-        if path == "/api/scenario":
-            sc_id = str(body.get("scenario", "normal_city"))
-            custom = body.get("custom")
-            if custom is not None:
-                if not isinstance(custom, dict):
-                    self._send_json({"ok": False, "msg": "Invalid custom scenario config"}, 400)
-                    return
-                emg = custom.get("emergency")
-                if emg is not None:
-                    if (
-                        not isinstance(emg, dict)
-                        or emg.get("subtype", "Ambulance") not in ALLOWED_EMERGENCY_SUBTYPES
-                        or str(emg.get("direction", "SOUTH")).upper() not in ALLOWED_APPROACHES
-                    ):
-                        self._send_json({"ok": False, "msg": "Invalid custom emergency config"}, 400)
-                        return
-                    try:
-                        int(emg.get("count", 1))
-                    except (TypeError, ValueError):
-                        self._send_json({"ok": False, "msg": "Invalid emergency count"}, 400)
-                        return
-            res = SIM.load_scenario(sc_id, custom)
-            self._send_json(res)
-            return
+    def _api_scenarios(self, body: dict) -> None:
+        self._send_json({"scenarios": SCENARIOS})
 
-        if path == "/api/signal_mode":
-            with SIM.lock:
-                mode = body.get("mode", SIM.signal_mode)
-                if mode in ("fixed", "coordinated"):
-                    SIM.signal_mode = mode
-                    for sig in SIM.intersections.values():
-                        sig.manual_override = False
-                    SIM.log_event(f"Signal mode switched to {mode.upper()}")
-                if isinstance(body.get("fixed"), dict):
-                    allowed_fixed = {
-                        k: v for k, v in body["fixed"].items()
-                        if k in ("ns_green", "ew_green", "yellow", "use_left_phase")
-                    }
-                    try:
-                        SIM.fixed_ctrl.configure(**allowed_fixed)
-                    except (TypeError, ValueError):
-                        self._send_json({"ok": False, "msg": "Invalid fixed signal config"}, 400)
-                        return
-                if isinstance(body.get("coordinated"), dict):
-                    allowed_coord = {
-                        k: v for k, v in body["coordinated"].items()
-                        if k in ("offset", "cycle_length", "green_duration", "yellow_duration", "phase_sequence")
-                    }
-                    try:
-                        SIM.coord_ctrl.configure(**allowed_coord)
-                    except (TypeError, ValueError):
-                        self._send_json({"ok": False, "msg": "Invalid coordinated signal config"}, 400)
-                        return
-            self._send_json({"ok": True, "mode": SIM.signal_mode})
-            return
+    def _api_sumo_status(self, body: dict) -> None:
+        self._send_json({"available": SUMO.is_available(), "connected": SUMO.connected})
 
-        if path == "/api/signal_manual":
-            with SIM.lock:
-                iid = body.get("int_id", "INT_B")
-                sig = SIM.intersections.get(iid)
-                if not sig:
-                    self._send_json({"ok": False, "msg": "Invalid intersection"}, 400)
-                    return
-                action = body.get("action")
-                if action == "RESUME_AUTO":
+    # -- change the simulation ----------------------------------------------------
+    def _api_scenario(self, body: dict) -> None:
+        self._send_json(SIM.load_scenario(body.get("scenario", "normal_city"), body.get("custom")))
+
+    def _api_signal_mode(self, body: dict) -> None:
+        with SIM.lock:
+            if "mode" in body:
+                SIM.signal_mode = body["mode"]
+                for sig in SIM.intersections.values():
                     sig.manual_override = False
-                    SIM.log_event(f"{iid} returned to automatic {SIM.signal_mode.upper()} control")
-                    self._send_json({"ok": True, "msg": "Resumed automatic control"})
-                    return
-                if action == "NS_GREEN":
-                    sig.manual_override = True
-                    sig.set_ns_green()
-                    SIM.log_event(f"Manual override: {iid} NORTH-SOUTH GREEN")
-                    self._send_json({"ok": True, "msg": f"{iid} N-S Green"})
-                    return
-                if action == "EW_GREEN":
-                    sig.manual_override = True
-                    sig.set_ew_green()
-                    SIM.log_event(f"Manual override: {iid} EAST-WEST GREEN")
-                    self._send_json({"ok": True, "msg": f"{iid} E-W Green"})
-                    return
-                if action == "NS_LEFT":
-                    sig.manual_override = True
-                    sig.set_ns_left_green()
-                    SIM.log_event(f"Manual override: {iid} N-S LEFT GREEN")
-                    self._send_json({"ok": True, "msg": f"{iid} N-S Left Green"})
-                    return
-                if action == "EW_LEFT":
-                    sig.manual_override = True
-                    sig.set_ew_left_green()
-                    SIM.log_event(f"Manual override: {iid} E-W LEFT GREEN")
-                    self._send_json({"ok": True, "msg": f"{iid} E-W Left Green"})
-                    return
-                if action == "ALL_RED":
-                    sig.manual_override = True
-                    sig.set_all_red()
-                    sig.phase_label = "ALL RED (MANUAL)"
-                    SIM.log_event(f"Manual override: {iid} ALL RED")
-                    self._send_json({"ok": True, "msg": f"{iid} All Red"})
-                    return
+                SIM.log_event(f"Signal mode switched to {body['mode'].upper()}")
+            if "fixed" in body:
+                SIM.fixed_ctrl.configure(**body["fixed"])
+            if "coordinated" in body:
+                SIM.coord_ctrl.configure(**body["coordinated"])
+            mode = SIM.signal_mode
+        self._send_json({"ok": True, "mode": mode})
 
-                mov = body.get("movement", "")
-                col = body.get("color", "RED")
-                ok, msg = sig.try_set_movement(mov, col)
+    def _api_signal_manual(self, body: dict) -> None:
+        iid = body.get("int_id", "INT_B")
+        action = body.get("action")
+        with SIM.lock:
+            sig = SIM.intersections.get(iid)
+            if not sig:
+                raise ApiError(400, "Invalid intersection")
+            if action == "RESUME_AUTO":
+                sig.manual_override = False
+                SIM.log_event(f"{iid} returned to automatic {SIM.signal_mode.upper()} control")
+                result = {"ok": True, "msg": "Resumed automatic control"}
+            elif action:
+                change, event, answer = {
+                    "NS_GREEN": (sig.set_ns_green, "NORTH-SOUTH GREEN", "N-S Green"),
+                    "EW_GREEN": (sig.set_ew_green, "EAST-WEST GREEN", "E-W Green"),
+                    "NS_LEFT": (sig.set_ns_left_green, "N-S LEFT GREEN", "N-S Left Green"),
+                    "EW_LEFT": (sig.set_ew_left_green, "E-W LEFT GREEN", "E-W Left Green"),
+                    "ALL_RED": (sig.set_all_red, "ALL RED", "All Red"),
+                }[action]
+                sig.manual_override = True
+                change()
+                if action == "ALL_RED":
+                    sig.phase_label = "ALL RED (MANUAL)"
+                SIM.log_event(f"Manual override: {iid} {event}")
+                result = {"ok": True, "msg": f"{iid} {answer}"}
+            else:
+                ok, msg = sig.try_set_movement(body["movement"], body.get("color", "RED"))
                 if ok:
                     SIM.log_event(f"Manual: {iid} {msg}")
-                self._send_json({"ok": ok, "msg": msg})
-            return
+                result = {"ok": ok, "msg": msg}
+        self._send_json(result)
 
-        if path == "/api/generator":
-            with SIM.lock:
-                if "preset" in body:
-                    SIM.vehicle_mgr.generator.apply_preset(body["preset"])
-                    SIM.log_event(f"Traffic preset: {body['preset'].upper()}")
-                if "rates" in body:
-                    SIM.vehicle_mgr.generator.set_rates(body["rates"])
-                if "junction_rates" in body and isinstance(body["junction_rates"], dict):
-                    SIM.vehicle_mgr.generator.set_all_junction_rates(body["junction_rates"])
-                if "enabled" in body:
-                    SIM.vehicle_mgr.generator.enabled = bool(body["enabled"])
-                    SIM.log_event("Traffic spawning " + ("STARTED" if SIM.vehicle_mgr.generator.enabled else "PAUSED"))
-            self._send_json({"ok": True, "generator": SIM.vehicle_mgr.generator.to_dict()})
-            return
+    def _api_generator(self, body: dict) -> None:
+        with SIM.lock:
+            generator = SIM.vehicle_mgr.generator
+            if "preset" in body:
+                generator.apply_preset(body["preset"])
+                SIM.log_event(f"Traffic preset: {body['preset'].upper()}")
+            if "rates" in body:
+                generator.set_rates(body["rates"])
+            if "junction_rates" in body:
+                generator.set_all_junction_rates(body["junction_rates"])
+            if "enabled" in body:
+                generator.enabled = body["enabled"]
+                SIM.log_event("Traffic spawning " + ("STARTED" if generator.enabled else "PAUSED"))
+            result = {"ok": True, "generator": generator.to_dict()}
+            encoded = json.dumps(result).encode("utf-8")
+        self._send_bytes(encoded, "application/json")
 
-        if path == "/api/corridor":
-            try:
-                num_j = int(body.get("num_junctions", 4))
-                spacing = float(body.get("spacing", 120.0))
-            except (TypeError, ValueError):
-                self._send_json({"ok": False, "msg": "Invalid corridor parameters"}, 400)
-                return
-            if num_j not in (3, 4) or not math.isfinite(spacing) or spacing < 80.0 or spacing > 220.0:
-                self._send_json({"ok": False, "msg": "num_junctions must be 3 or 4, spacing 80-220m"}, 400)
-                return
+    def _api_corridor(self, body: dict) -> None:
+        metadata = {
+            k: body[k]
+            for k in ("corridor_name", "scale_meters_per_unit", "junction_mapping", "road_mapping", "approach_mapping")
+            if k in body
+        }
+        result = SIM.configure_corridor(
+            num_junctions=body.get("num_junctions", 4),
+            spacing=float(body.get("spacing", 120.0)),
+            custom_positions=body.get("custom_positions"),
+            metadata=metadata or None,
+            safe_guard=not body.get("force", False),
+        )
+        self._send_json(result, 409 if result.get("conflict") else 200)
 
-            custom_positions = None
-            raw_pos = body.get("custom_positions")
-            if isinstance(raw_pos, dict):
-                custom_positions = {}
-                for k, v in raw_pos.items():
-                    if k not in ("INT_A", "INT_B", "INT_C", "INT_D") or not isinstance(v, (list, tuple)) or len(v) != 2:
-                        self._send_json({"ok": False, "msg": "Invalid custom_positions entry"}, 400)
-                        return
-                    try:
-                        px, pz = float(v[0]), float(v[1])
-                    except (TypeError, ValueError):
-                        self._send_json({"ok": False, "msg": "Invalid custom_positions coordinates"}, 400)
-                        return
-                    if not (math.isfinite(px) and math.isfinite(pz)) or abs(px) > 500.0 or abs(pz) > 1000.0:
-                        self._send_json({"ok": False, "msg": "custom_positions out of bounds"}, 400)
-                        return
-                    custom_positions[k] = (px, pz)
+    def _api_select_junction(self, body: dict) -> None:
+        result = SIM.select_junction(body["int_id"])
+        self._send_json(result, 200 if result.get("ok") else 400)
 
-            metadata = {
-                k: body[k]
-                for k in ("corridor_name", "scale_meters_per_unit", "junction_mapping", "road_mapping", "approach_mapping")
-                if k in body
-            }
-            safe_guard = not bool(body.get("force", False))
-            res = SIM.configure_corridor(
-                num_junctions=num_j,
-                spacing=spacing,
-                custom_positions=custom_positions,
-                metadata=metadata or None,
-                safe_guard=safe_guard,
+    def _api_spawn_emergency(self, body: dict) -> None:
+        approach, subtype = body.get("approach", "SOUTH"), body.get("subtype", "Ambulance")
+        with SIM.lock:
+            vehicle = SIM.vehicle_mgr.spawn_vehicle(
+                approach, subtype, TurnIntent(body.get("turn", "STRAIGHT")), SIM.sim_time, "INT_B", force=True
             )
-            status = 409 if res.get("conflict") else 200
-            self._send_json(res, status)
+            if vehicle:
+                SIM.log_event(f"Dispatched {subtype} ({vehicle.id}) from {approach}")
+        self._send_json({"ok": True, "id": vehicle.id} if vehicle else {"ok": False, "msg": "Could not spawn"})
+
+    def _api_sim_control(self, body: dict) -> None:
+        with SIM.lock:
+            if "paused" in body:
+                SIM.paused = body["paused"]
+            if "speed_mult" in body:
+                SIM.speed_mult = max(0.25, min(10.0, float(body["speed_mult"])))
+            if body.get("restart"):
+                SIM.load_scenario(SIM.scenario)
+            if "weather" in body:
+                SIM.weather = body["weather"]
+            if "time_of_day" in body:
+                SIM.time_of_day = float(body["time_of_day"])
+            replay = body.get("replay")
+            if replay == "start":
+                SIM.replay_mode, SIM.replay_idx, SIM.paused = True, 0, False
+            elif replay == "stop":
+                SIM.replay_mode = False
+            elif replay == "seek":
+                SIM.replay_idx = body.get("idx", 0)
+        self._send_json({"ok": True})
+
+    # -- files ------------------------------------------------------------------
+    def _api_export(self, body: dict) -> None:
+        with SIM.lock:
+            result = SIM.metrics.export_results(SIM.scenario, SIM.signal_mode, SIM.last_summary)
+            SIM.log_event("Exported results.csv & results.json")
+        self._send_json({"ok": True, "files": ["results.csv", "results.json"], "summary": result["summary"]})
+
+    def _api_sumo_generate(self, body: dict) -> None:
+        config = SUMO.generate_corridor_config()
+        self._send_json({"ok": True, "config_name": os.path.basename(config), "available": SUMO.is_available()})
+
+    def _api_save_clips(self, body: dict) -> None:
+        videos: dict[str, bytes] = {}
+        for side in schemas.SIDES:
+            encoded = body.pop(side, None)
+            if not encoded:
+                continue
+            if encoded.startswith("data:") and "," in encoded[:200]:
+                encoded = encoded.split(",", 1)[1]
+            if not encoded:
+                continue  # the browser recorded nothing for this side; keep the others
+            try:
+                videos[side] = base64.b64decode(encoded, validate=True)
+            except (binascii.Error, ValueError):
+                raise ApiError(400, f"Invalid base64 for {side}") from None
+            if len(videos[side]) > MAX_SINGLE_CLIP_BYTES:
+                raise ApiError(413, f"Clip {side} exceeds the size limit")
+        name, files, ready = CLIPS.save(videos, body.get("format", "webm"), body.get("telemetry", []))
+        SIM.log_event(f"Saved CCTV clips {name}")
+        urls = {side: f"/api/clip_download?clip={name}&file={side}.mp4" for side in ready}
+        self._send_json({"ok": True, "clip_name": name, "files": files, "urls": urls})
+
+    def _api_clip_download(self, body: dict) -> None:
+        query = parse_qs(self._query, max_num_fields=4)
+        name = (query.get("file") or [""])[0]
+        path = CLIPS.open_file((query.get("clip") or [""])[0], name)
+        if path is None:
+            raise ApiError(404, "Clip not found")
+        self._send_bytes(path.read_bytes(), "video/mp4", extra={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    # -- Urban Flow backend -------------------------------------------------------
+    def _bridge_health(self, body: dict) -> None:
+        with SIM.lock:
+            result = {
+                "ok": True,
+                "schema_version": SCHEMA_VERSION,
+                "sim_time": round(SIM.sim_time, 2),
+                "paused": SIM.paused,
+                "signal_mode": SIM.signal_mode,
+                "num_junctions": len(SIM.intersections),
+            }
+        self._send_json(result)
+
+    def _bridge_junctions(self, body: dict) -> None:
+        self._send_json({"ok": True, "schema_version": SCHEMA_VERSION, "junctions": SIM.get_junction_states_v1()})
+
+    def _bridge_metrics(self, body: dict) -> None:
+        with SIM.lock:
+            metrics = SIM.last_summary
+        self._send_json({"ok": True, "schema_version": SCHEMA_VERSION, "metrics": metrics})
+
+    def _bridge_signal_decision(self, body: dict) -> None:
+        code, result = SIM.apply_safe_signal_decision(body)
+        self._send_json(result, code)
+
+    def _bridge_platoon(self, body: dict) -> None:
+        code, result = SIM.receive_platoon_event(body)
+        self._send_json(result, code)
+
+    def _bridge_emergency(self, body: dict) -> None:
+        code, result = SIM.receive_emergency_event(body)
+        self._send_json(result, code)
+
+    def _bridge_control(self, body: dict) -> None:
+        code, result = SIM.control_lifecycle(body.get("action", ""))
+        self._send_json(result, code)
+
+
+class GameServer(ThreadingHTTPServer):
+    """One thread for each connection, but only so many (UF-13). A browser tab uses up to 6 connections."""
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._places = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._places.acquire(blocking=False):
+            self.shutdown_request(request)
             return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._places.release()
+            raise
 
-        if path == "/api/select_junction":
-            iid = str(body.get("int_id", "")).strip()
-            res = SIM.select_junction(iid)
-            self._send_json(res, 200 if res.get("ok") else 400)
-            return
-
-        if path == "/api/v1/bridge/signal-decision":
-            if not self._verify_bridge_auth():
-                return
-            code, res = SIM.apply_safe_signal_decision(body)
-            self._send_json(res, code)
-            return
-
-        if path == "/api/v1/bridge/platoon":
-            if not self._verify_bridge_auth():
-                return
-            code, res = SIM.receive_platoon_event(body)
-            self._send_json(res, code)
-            return
-
-        if path == "/api/v1/bridge/emergency":
-            if not self._verify_bridge_auth():
-                return
-            code, res = SIM.receive_emergency_event(body)
-            self._send_json(res, code)
-            return
-
-        if path == "/api/v1/bridge/control":
-            if not self._verify_bridge_auth():
-                return
-            code, res = SIM.control_lifecycle(body.get("action", ""))
-            self._send_json(res, code)
-            return
-
-        if path == "/api/spawn_emergency":
-            approach = str(body.get("approach", "SOUTH")).upper()
-            subtype = str(body.get("subtype", "Ambulance"))
-            turn_str = str(body.get("turn", "STRAIGHT")).upper()
-            if approach not in ALLOWED_APPROACHES or subtype not in ALLOWED_EMERGENCY_SUBTYPES or turn_str not in ALLOWED_TURNS:
-                self._send_json({"ok": False, "msg": "Invalid emergency spawn parameters"}, 400)
-                return
-            with SIM.lock:
-                turn = TurnIntent(turn_str)
-                v = SIM.vehicle_mgr.spawn_vehicle(approach, subtype, turn, SIM.sim_time, "INT_B", force=True)
-                if v:
-                    SIM.log_event(f"Dispatched {subtype} ({v.id}) from {approach}")
-                    self._send_json({"ok": True, "id": v.id})
-                else:
-                    self._send_json({"ok": False, "msg": "Could not spawn"})
-            return
-
-        if path == "/api/sim_control":
-            with SIM.lock:
-                if "paused" in body:
-                    SIM.paused = bool(body["paused"])
-                if "speed_mult" in body:
-                    try:
-                        spd = float(body["speed_mult"])
-                    except (TypeError, ValueError):
-                        self._send_json({"ok": False, "msg": "Invalid speed_mult"}, 400)
-                        return
-                    if not math.isfinite(spd):
-                        self._send_json({"ok": False, "msg": "Invalid speed_mult"}, 400)
-                        return
-                    SIM.speed_mult = max(0.25, min(10.0, spd))
-                if body.get("restart"):
-                    SIM.load_scenario(SIM.scenario)
-                if "weather" in body and body["weather"] in ("clear", "rain"):
-                    SIM.weather = body["weather"]
-                if "time_of_day" in body:
-                    try:
-                        tod = float(body["time_of_day"])
-                    except (TypeError, ValueError):
-                        self._send_json({"ok": False, "msg": "Invalid time_of_day"}, 400)
-                        return
-                    if math.isfinite(tod):
-                        SIM.time_of_day = max(0.0, min(24.0, tod))
-                if body.get("replay") == "start":
-                    SIM.replay_mode = True
-                    SIM.replay_idx = 0
-                    SIM.paused = False
-                elif body.get("replay") == "stop":
-                    SIM.replay_mode = False
-                elif body.get("replay") == "seek":
-                    try:
-                        SIM.replay_idx = max(0, int(body.get("idx", 0)))
-                    except (TypeError, ValueError):
-                        self._send_json({"ok": False, "msg": "Invalid replay idx"}, 400)
-                        return
-            self._send_json({"ok": True})
-            return
-
-        if path == "/api/export":
-            with SIM.lock:
-                res = SIM.metrics.export_results(SIM.scenario, SIM.signal_mode, SIM.last_summary)
-                SIM.log_event("Exported results.csv & results.json")
-            self._send_json({"ok": True, **res})
-            return
-
-        if path == "/api/sumo_generate":
-            cfg = SUMO.generate_corridor_config()
-            self._send_json({"ok": True, "config_path": cfg, "available": SUMO.is_available()})
-            return
-
-        if path == "/api/save_clips":
-            src_fmt = "mp4" if body.get("format") == "mp4" else "webm"
-            decoded_clips: dict[str, bytes] = {}
-            for side in ("north", "south", "east", "west"):
-                b64 = body.get(side)
-                if b64:
-                    if not isinstance(b64, str):
-                        self._send_json({"ok": False, "msg": f"Invalid clip payload for {side}"}, 400)
-                        return
-                    if "," in b64:
-                        b64 = b64.split(",", 1)[1]
-                    try:
-                        raw_bytes = base64.b64decode(b64, validate=True)
-                    except (binascii.Error, ValueError):
-                        self._send_json({"ok": False, "msg": f"Invalid base64 for {side}"}, 400)
-                        return
-                    if len(raw_bytes) > MAX_SINGLE_CLIP_BYTES:
-                        self._send_json({"ok": False, "msg": f"Clip {side} exceeds size limit"}, 413)
-                        return
-                    decoded_clips[side] = raw_bytes
-
-            telemetry = body.get("telemetry", [])
-            if not isinstance(telemetry, list) or len(telemetry) > 5000:
-                self._send_json({"ok": False, "msg": "Invalid telemetry payload"}, 400)
-                return
-
-            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            clip_name = f"clip_{ts}"
-            out_dir = os.path.join(DATA_DIR, "clips", clip_name)
-            os.makedirs(out_dir, exist_ok=True)
-            ffmpeg_bin = shutil.which("ffmpeg")
-            saved = []
-            urls = {}
-            for side, raw_bytes in decoded_clips.items():
-                mp4_path = os.path.join(out_dir, f"{side}.mp4")
-                if src_fmt == "mp4":
-                    with open(mp4_path, "wb") as f:
-                        f.write(raw_bytes)
-                    saved.append(mp4_path)
-                    urls[side] = f"/api/clip_download?clip={clip_name}&file={side}.mp4"
-                else:
-                    webm_path = os.path.join(out_dir, f"{side}.webm")
-                    with open(webm_path, "wb") as f:
-                        f.write(raw_bytes)
-                    if ffmpeg_bin:
-                        conv = subprocess.run(
-                            [
-                                ffmpeg_bin, "-y", "-i", webm_path,
-                                "-c:v", "libx264", "-crf", "14", "-preset", "medium",
-                                "-profile:v", "high", "-level:v", "4.1",
-                                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                                mp4_path,
-                            ],
-                            capture_output=True,
-                            check=False,
-                        )
-                        if conv.returncode == 0 and os.path.isfile(mp4_path):
-                            os.remove(webm_path)
-                            saved.append(mp4_path)
-                            urls[side] = f"/api/clip_download?clip={clip_name}&file={side}.mp4"
-                            continue
-                    saved.append(webm_path)
-            tele_path = os.path.join(out_dir, "telemetry.json")
-            with open(tele_path, "w", encoding="utf-8") as f:
-                json.dump(telemetry, f, indent=2)
-            saved.append(tele_path)
-            SIM.log_event(f"Saved 4-side MP4 CCTV clips to {out_dir}")
-            self._send_json({"ok": True, "folder": out_dir, "clip_name": clip_name, "files": saved, "urls": urls})
-            return
-
-        self.send_error(404, "Unknown endpoint")
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._places.release()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="TRAFFIC COMMAND: Urban Flow")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--link", action="store_true", help="print a one-time sign-in address for the running simulator")
+    parser.add_argument("--role", choices=SIM_PAGE_ROLES, default="operator", help="with --link: viewer can only watch")
     args = parser.parse_args()
+    if args.link:
+        print(f"http://127.0.0.1:{args.port}/#login={create_sim_login_code(BRIDGE_TOKEN, args.role)}")
+        return
 
     t = threading.Thread(target=_sim_loop, daemon=True)
     t.start()
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), GameHandler)
+    server = GameServer(("127.0.0.1", args.port), GameHandler)
     url = f"http://127.0.0.1:{args.port}"
     print(f"TRAFFIC COMMAND: Urban Flow running at {url}")
     if not args.no_browser:
-        webbrowser.open(url)
+        webbrowser.open(f"{url}/#login={create_sim_login_code(BRIDGE_TOKEN)}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -65,7 +65,8 @@ const SECURITY_HEADERS = {
     `script-src 'self'${IS_DEV ? " 'unsafe-inline'" : ""}; ` +
     `style-src 'self' 'unsafe-inline'; font-src 'self' data:; ` +
     `frame-src 'self' http://127.0.0.1:8765; ` +
-    `connect-src 'self' http://127.0.0.1:8000;`,
+    `connect-src 'self' http://127.0.0.1:8000; ` +
+    `object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
 };
 
 function withSecurityHeaders(response: Response): Response {

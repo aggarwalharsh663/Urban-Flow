@@ -145,7 +145,7 @@ class TrafficInputManager:
             )
         return jid
 
-    def ingest_normalized_bundle(
+    def _build_bundle(
         self,
         *,
         junction_id: str,
@@ -157,7 +157,7 @@ class TrafficInputManager:
         now_epoch: Optional[float] = None,
         metadata: Optional[dict] = None,
     ) -> dict:
-        """Validate, deduplicate, and store a normalized 4-approach observation bundle for one junction."""
+        """Validate and normalize a 4-approach observation bundle for one junction. Stores nothing."""
         now = time.time() if now_epoch is None else float(now_epoch)
         src = str(source or "").strip().lower()
         if src not in VALID_SOURCES:
@@ -221,10 +221,7 @@ class TrafficInputManager:
                 if observation_id
                 else f"{src}:{jid}:{_compute_fingerprint(src, jid, ts_epoch, normalized_approaches)}"
             )
-            if not self._dedup.check_and_record(dedup_key):
-                raise ValueError(f"Duplicate/repeated observation rejected ({dedup_key})")
-
-            bundle = {
+            return {
                 "observation_id": dedup_key,
                 "junction_id": jid,
                 "source": src,
@@ -234,8 +231,26 @@ class TrafficInputManager:
                 "records": [normalized_approaches[a] for a in VALID_APPROACHES],
                 "metadata": dict(metadata) if isinstance(metadata, dict) else {},
             }
-            self._stores[src][jid] = bundle
-            return self._annotate_freshness(bundle, now)
+
+    def _store_bundles(self, bundles: List[dict]) -> None:
+        """Deduplicate and store all of them, or none (FM-3)."""
+        with self._lock:
+            seen: set[str] = set()
+            for bundle in bundles:
+                key = bundle["observation_id"]
+                if key in seen or key in self._dedup:
+                    raise ValueError(f"Duplicate/repeated observation rejected ({key})")
+                seen.add(key)
+            for bundle in bundles:
+                self._dedup.check_and_record(bundle["observation_id"])
+                self._stores[bundle["source"]][bundle["junction_id"]] = bundle
+
+    def ingest_normalized_bundle(self, *, now_epoch: Optional[float] = None, **observation: Any) -> dict:
+        """Validate, deduplicate, and store the observation of one junction. Takes the fields of _build_bundle."""
+        now = time.time() if now_epoch is None else float(now_epoch)
+        bundle = self._build_bundle(now_epoch=now, **observation)
+        self._store_bundles([bundle])
+        return self._annotate_freshness(bundle, now)
 
     def ingest_camera_analysis(
         self,
@@ -296,11 +311,22 @@ class TrafficInputManager:
     ) -> List[dict]:
         """
         Mode B: Validate and ingest normalized JunctionState v1.0.0 payloads from TrafficSimulation.
+        One invalid junction refuses all of them, so the store never holds half of a snapshot.
         """
+        now = time.time() if now_epoch is None else float(now_epoch)
+        bundles = self._simulation_bundles(junction_states, now)
+        self._store_bundles(bundles)
+        return [self._annotate_freshness(b, now) for b in bundles]
+
+    def preview_simulation_states(self, junction_states: List[dict], now_epoch: Optional[float] = None) -> Dict[str, dict]:
+        """What ingest_simulation_states would store, by junction. Changes nothing (FM-3)."""
+        now = time.time() if now_epoch is None else float(now_epoch)
+        return {b["junction_id"]: self._annotate_freshness(b, now) for b in self._simulation_bundles(junction_states, now)}
+
+    def _simulation_bundles(self, junction_states: List[dict], now: float) -> List[dict]:
         if not isinstance(junction_states, list):
             raise ValueError("junction_states must be a list")
-        now = time.time() if now_epoch is None else float(now_epoch)
-        ingested: List[dict] = []
+        bundles: List[dict] = []
 
         for item in junction_states:
             ok, err = validate_junction_state(item, self._valid_junctions, now_epoch=now, max_age_seconds=self._max_age_seconds)
@@ -315,7 +341,7 @@ class TrafficInputManager:
                 }
                 for app in VALID_APPROACHES
             }
-            bundle = self.ingest_normalized_bundle(
+            bundle = self._build_bundle(
                 junction_id=item["junction_id"],
                 source="simulation",
                 approaches=approaches,
@@ -326,8 +352,8 @@ class TrafficInputManager:
                     "remaining_phase_time": item["remaining_phase_time"],
                 },
             )
-            ingested.append(bundle)
-        return ingested
+            bundles.append(bundle)
+        return bundles
 
     def _annotate_freshness(self, bundle: dict, now_epoch: float) -> dict:
         age = max(0.0, round(now_epoch - float(bundle["timestamp"]), 3))

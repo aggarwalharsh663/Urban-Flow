@@ -48,6 +48,7 @@ class EmergencyCorridorConfig:
     all_red_s: float = 1.0
     pedestrian_clearance_s: float = 4.0
     max_preemption_s: float = 35.0
+    preemption_cooldown_s: float = 20.0  # normal signals for at least this long after max_preemption_s (FM-3)
     emergency_timeout_s: float = 40.0
     prep_lead_time_s: float = 15.0
 
@@ -67,6 +68,8 @@ class EmergencyCorridorCoordinator:
         self._lock = threading.RLock()
         self._active: Dict[str, dict] = {}
         self._preemption_started_at: Dict[str, float] = {}
+        self._cooldown_until: Dict[str, float] = {}
+        self._last_priority: Dict[str, tuple] = {}  # what was logged last for each junction
         self.decision_log: List[dict] = []
 
     def _log_decision(self, now: float, action: str, details: dict) -> None:
@@ -267,10 +270,24 @@ class EmergencyCorridorCoordinator:
 
                 if not candidates:
                     self._preemption_started_at.pop(jid, None)
+                    self._last_priority.pop(jid, None)
                     decisions[jid] = {
                         "junction_id": jid,
                         "mode": "NORMAL_ADAPTIVE",
                         "emergency_active": False,
+                        "priority_approach": None,
+                        "compatible_emergencies": [],
+                        "deferred_emergencies": [],
+                    }
+                    continue
+
+                # After the limit the other roads get their turn first, also if the emergency is still there
+                if now < self._cooldown_until.get(jid, now):
+                    decisions[jid] = {
+                        "junction_id": jid,
+                        "mode": "NORMAL_ADAPTIVE",
+                        "emergency_active": False,
+                        "reason": "Normal adaptive cycle after the emergency preemption limit.",
                         "priority_approach": None,
                         "compatible_emergencies": [],
                         "deferred_emergencies": [],
@@ -282,6 +299,8 @@ class EmergencyCorridorCoordinator:
                 hold_elapsed = now - hold_start
                 if hold_elapsed > self.config.max_preemption_s:
                     self._preemption_started_at.pop(jid, None)
+                    self._last_priority.pop(jid, None)
+                    self._cooldown_until[jid] = now + self.config.preemption_cooldown_s
                     self._log_decision(now, "PREEMPTION_BOUND_RELEASE", {"junction_id": jid, "hold_elapsed_s": round(hold_elapsed, 2)})
                     decisions[jid] = {
                         "junction_id": jid,
@@ -337,6 +356,11 @@ class EmergencyCorridorCoordinator:
                     "deferred_emergencies": deferred,
                     "remaining_preemption_budget_s": round(max(0.0, self.config.max_preemption_s - hold_elapsed), 2),
                 }
+                # Logged when it changes. The same entry every two seconds would push everything else out (FM-3)
+                current = (win_app, tuple(compatible), tuple(d["emergency_id"] for d in deferred))
+                if self._last_priority.get(jid) == current:
+                    continue
+                self._last_priority[jid] = current
                 self._log_decision(
                     now,
                     "PRIORITY_ASSIGNED",

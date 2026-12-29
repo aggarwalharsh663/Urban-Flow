@@ -13,7 +13,10 @@ storage cleanup, model integrity, and atomic persistence.
 from __future__ import annotations
 
 import base64
+import contextlib
+import functools
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -21,6 +24,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,7 +32,20 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
+
+# backend/.env first: the settings below are read when this file is imported (UF-25)
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:
+    pass
+
+try:
+    import fcntl  # not on Windows
+except ImportError:
+    fcntl = None
 
 from PIL import Image
 
@@ -39,6 +56,13 @@ logger = logging.getLogger("urban_flow.security")
 class OperationCancelledError(RuntimeError):
     """Raised when an operation is cooperatively cancelled before or during execution."""
     pass
+
+
+class InvalidMediaError(ValueError):
+    """
+    A problem with the user's picture or video. The message is written for the user and may be shown.
+    Any other ValueError is an internal error, and its text must not leave the server (UF-03).
+    """
 
 # Base directory references
 BASE_DIR = Path(__file__).resolve().parent
@@ -112,15 +136,20 @@ MAX_VEHICLE_COUNT = 10_000
 MAX_CONCURRENT_INFERENCES = 2
 INFERENCE_TIMEOUT_SECONDS_IMAGE = 45
 INFERENCE_TIMEOUT_SECONDS_VIDEO = 300  # whole-clip tracking (was 90 s for a single frame)
+INFERENCE_TIMEOUT_SECONDS_MULTI_VIDEO = 580  # up to four clips; the web page gives up after 600 s
+# These are defaults. services/analysis_jobs.py lists the environment settings that change them.
 
 # Storage Retention & Cleanup
 UPLOAD_RETENTION_HOURS = 24
 REPORT_RETENTION_HOURS = 72
 MAX_STORAGE_BYTES = 500 * 1024 * 1024  # 500 MB max total uploads & reports
 MAX_REPORTS_COUNT = 500
+PARTIAL_FILE_SECONDS = 15 * 60  # an unfinished file that nobody has written to for so long was left by a crash
 
 # Verified SHA-256 Hashes for Supported YOLO Models
 KNOWN_MODEL_HASHES = {
+    "urbanflow_junction.pt": "ff8c6d1e4657804164d32be88c899688ac21bfb284cbb34341446b59808dd6f5",  # run-backend-simulation-model.bat
+    "urbanflow_india.pt": "be31ebef85eccb123d95bcb519e3ae9b6e91df08a7071dc3d536179a273f9e66",
     "urbanflow_vit_weather.pt": "8c59b1ab80f8a4fe5542b9136614f653a2dd49c076ab2e0f417ec9d912f8943b",
     "urbanflow_vit_sim.pt": "f1c5116b4349f41f98c1000098223b0b87198eaa738da2d454563d4143aa3bf7",
     "yolov8n.pt": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36",
@@ -134,6 +163,10 @@ Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 # --- 1. API Authentication & Token Management with At-Rest Protection ---
 _api_token_cache: Optional[str] = None
+# Where the cached token came from: ("env", state of the blocked list) or (path, modification time) of the token file.
+_api_token_source: Any = None
+# Tokens saved without this mark come from versions that sent the master token to browsers (UF-01).
+_TOKEN_FORMAT = "v2:"
 _token_lock = threading.Lock()
 
 
@@ -250,73 +283,178 @@ def secure_file_permissions(path: Path):
             pass
 
 
+def _stamp(path: Path) -> Any:
+    try:
+        return (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _token_file_stamp() -> Any:
+    return _stamp(TOKEN_FILE)
+
+
+def _retired_file() -> Path:
+    """Hashes of tokens that must not be used again: URBAN_FLOW_API_TOKEN values and scoped tokens."""
+    return TOKEN_FILE.with_name(".retired_api_tokens")
+
+
+def _is_retired(token: str) -> bool:
+    try:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest() in _retired_file().read_text(encoding="ascii").split()
+    except FileNotFoundError:
+        return False
+
+
+def _retire(token: str) -> None:
+    """Block a token for good. Only its hash is stored."""
+    with _retired_file().open("a", encoding="ascii") as out:
+        out.write(hashlib.sha256(token.encode("utf-8")).hexdigest() + "\n")
+    secure_file_permissions(_retired_file())
+
+
+def is_strong_token(token: str) -> bool:
+    """A secret that somebody chose must be as hard to guess as a generated one (UF-14)."""
+    return len(token) >= 32 and len(set(token)) >= 10
+
+
+def _read_token_file() -> str:
+    """A virus scanner or backup can hold the file for a moment. That is no reason to replace the token (UF-14)."""
+    for _ in range(10):
+        try:
+            return TOKEN_FILE.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            raise
+        except OSError:
+            time.sleep(0.1)
+    return TOKEN_FILE.read_text(encoding="utf-8").strip()
+
+
+def _load_token_file() -> Optional[str]:
+    """Read the saved token. Returns None if there is none, or if it may have been disclosed (UF-01)."""
+    if not TOKEN_FILE.is_file():
+        return None
+    try:
+        saved = _read_token_file()
+        encrypted = saved.startswith("DPAPI:")
+        body = saved[6:] if encrypted else saved
+        if not body.startswith(_TOKEN_FORMAT):
+            logger.warning(
+                "The saved API token was made by a version that sent it to browsers. It is replaced now; "
+                "scripts that use the old token need the new one."
+            )
+            return None
+        body = body[len(_TOKEN_FORMAT):]
+        token = _dpapi_unprotect(base64.b64decode(body)).decode("utf-8").strip() if encrypted else body
+        return token if len(token) >= 32 else None
+    except Exception as e:
+        logger.warning("Could not read token file: %s", e)
+        return None
+
+
+def _create_token_file() -> str:
+    """Generate and persist a new master token. Another process may win the race; then its token is used."""
+    new_token = secrets.token_urlsafe(32)
+    try:
+        if sys.platform == "win32":
+            enc = _dpapi_protect(new_token.encode("utf-8"))
+            payload = "DPAPI:" + _TOKEN_FORMAT + base64.b64encode(enc).decode("ascii")
+        else:
+            payload = _TOKEN_FORMAT + new_token
+        temp_file = TOKEN_FILE.with_name(f"{TOKEN_FILE.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            temp_file.touch(mode=0o600)
+            temp_file.write_text(payload, encoding="utf-8")
+            secure_file_permissions(temp_file)
+            os.replace(temp_file, TOKEN_FILE)
+        finally:
+            temp_file.unlink(missing_ok=True)
+        secure_file_permissions(TOKEN_FILE)
+        # Also secure .env if present
+        env_file = BASE_DIR / ".env"
+        if env_file.is_file():
+            secure_file_permissions(env_file)
+        return _load_token_file() or new_token
+    except Exception as e:
+        logger.warning("Could not persist generated API token: %s", e)
+        return new_token
+
+
 def get_or_create_api_token() -> str:
     """
-    Retrieve or generate a cryptographically secure random API token.
+    Retrieve or generate the master API token. It must never be sent to a browser: browsers get
+    a session instead (see session_auth.py).
     Token is encrypted at rest using Windows DPAPI (or restricted file permissions on POSIX).
     Precedence:
-      1. Environment variable URBAN_FLOW_API_TOKEN
+      1. Environment variable URBAN_FLOW_API_TOKEN, if it is not easy to guess
       2. Stored DPAPI-encrypted token in TOKEN_FILE (.urban_flow_token)
       3. Newly generated 256-bit token persisted with DPAPI encryption and restricted permissions
+    A token file that was replaced by another process (key rotation) takes effect without a restart.
     """
-    global _api_token_cache
-    if _api_token_cache:
-        return _api_token_cache
+    global _api_token_cache, _api_token_source
 
-    with _token_lock:
-        if _api_token_cache:
+    def cached() -> Optional[str]:
+        if not _api_token_cache:
+            return None
+        if _api_token_source is None:
             return _api_token_cache
+        if _api_token_source[0] == "env":
+            return _api_token_cache if _api_token_source[1] == _stamp(_retired_file()) else None
+        stamp = _token_file_stamp()
+        return _api_token_cache if stamp is None or stamp == _api_token_source else None
 
-        # Check environment
+    token = cached()
+    if token:
+        return token
+    with _token_lock:
+        token = cached()
+        if token:
+            return token
         env_token = os.getenv("URBAN_FLOW_API_TOKEN", "").strip()
         if env_token:
-            _api_token_cache = env_token
-            return _api_token_cache
-
-        # Check token file
-        if TOKEN_FILE.is_file():
-            try:
-                saved = TOKEN_FILE.read_text(encoding="utf-8").strip()
-                if saved.startswith("DPAPI:"):
-                    raw_b64 = saved[6:]
-                    decrypted = _dpapi_unprotect(base64.b64decode(raw_b64)).decode("utf-8").strip()
-                    if decrypted and len(decrypted) >= 32:
-                        _api_token_cache = decrypted
-                        secure_file_permissions(TOKEN_FILE)
-                        return _api_token_cache
-                elif saved and len(saved) >= 32:
-                    # Legacy plaintext token - migrate to DPAPI encryption
-                    _api_token_cache = saved
-                    if sys.platform == "win32":
-                        try:
-                            enc = _dpapi_protect(saved.encode("utf-8"))
-                            TOKEN_FILE.write_text("DPAPI:" + base64.b64encode(enc).decode("ascii"), encoding="utf-8")
-                        except Exception:
-                            pass
-                    secure_file_permissions(TOKEN_FILE)
-                    return _api_token_cache
-            except Exception as e:
-                logger.warning("Could not read token file: %s", e)
-
-        # Generate new cryptographically secure token
-        new_token = secrets.token_urlsafe(32)
-        try:
-            if sys.platform == "win32":
-                enc = _dpapi_protect(new_token.encode("utf-8"))
-                payload = "DPAPI:" + base64.b64encode(enc).decode("ascii")
+            retired_stamp = _stamp(_retired_file())
+            if not is_strong_token(env_token):
+                logger.error(
+                    "URBAN_FLOW_API_TOKEN is ignored because it is easy to guess. Use at least 32 random characters, for "
+                    "example from: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
+                )
+            elif _is_retired(env_token):
+                logger.error("URBAN_FLOW_API_TOKEN is blocked because it leaked or was replaced. Remove it or set a new value.")
             else:
-                payload = new_token
-            TOKEN_FILE.write_text(payload, encoding="utf-8")
+                _api_token_source, _api_token_cache = ("env", retired_stamp), env_token
+                return env_token
+        stamp = _token_file_stamp()
+        token = _load_token_file()
+        if token:
             secure_file_permissions(TOKEN_FILE)
-            # Also secure .env if present
-            env_file = BASE_DIR / ".env"
-            if env_file.is_file():
-                secure_file_permissions(env_file)
-        except Exception as e:
-            logger.warning("Could not persist generated API token: %s", e)
+        else:
+            token = _create_token_file()
+            stamp = _token_file_stamp()
+        _api_token_source, _api_token_cache = stamp, token
+        return token
 
-        _api_token_cache = new_token
-        return _api_token_cache
+
+def rotate_api_token() -> None:
+    """
+    Replace the master token. Scoped tokens, media tickets, launch codes and sessions made from it stop working.
+    A token from URBAN_FLOW_API_TOKEN is blocked for good; until a new one is set, the token file is used.
+    """
+    global _api_token_cache, _api_token_source
+    env_token = os.getenv("URBAN_FLOW_API_TOKEN", "").strip()
+    with _token_lock:
+        if env_token and not _is_retired(env_token):
+            _retire(env_token)
+        token = _create_token_file()
+        _api_token_source, _api_token_cache = _token_file_stamp(), token
+
+
+def retire_leaked_token(candidate: Optional[str]) -> bool:
+    """Replace the master token if this value, found in a browser cookie, is the current one."""
+    if not candidate or not safe_equals(candidate.strip(), get_or_create_api_token().strip()):
+        return False
+    logger.error("A browser presented the current master token in an old cookie. The token has leaked and is replaced.")
+    rotate_api_token()
+    return True
 
 
 def safe_equals(a: Optional[str], b: Optional[str]) -> bool:
@@ -351,17 +489,50 @@ SCOPE_ADMIN = "admin"
 ALL_SCOPES = {SCOPE_READ, SCOPE_REPORTS_WRITE, SCOPE_INFERENCE_WRITE, SCOPE_ADMIN}
 
 
-def generate_scoped_token(scope: str) -> str:
-    """
-    Derive a cryptographically tied token strictly limited to the specified scope.
-    Uses HMAC-SHA256 with the master per-install secret as key.
-    """
+SCOPED_TOKEN_SECONDS = 24 * 3600
+MAX_SCOPED_TOKEN_SECONDS = 90 * 24 * 3600
+
+
+def _scoped_token_signature(body: str) -> str:
     import hmac
+    key = hmac.new(get_or_create_api_token().strip().encode("utf-8"), b"urban-flow/scoped-token/v2", hashlib.sha256).digest()
+    return hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def generate_scoped_token(scope: str, lifetime_seconds: int = SCOPED_TOKEN_SECONDS) -> str:
+    """
+    A token for a tool that needs only one scope: ufs2.<scope>.<expiry>.<random part>.<signature>
+    Every token is different, ends by itself and can be revoked alone (UF-14). It is signed with a key derived from
+    the master token, so replacing that ends all of them.
+    """
     if scope not in ALL_SCOPES:
         raise ValueError(f"Invalid authorization scope: {scope}")
-    master = get_or_create_api_token().encode("utf-8")
-    sig = hmac.new(master, f"scope:{scope}".encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"uf_{scope[:4]}_{sig[:32]}"
+    if not 60 <= lifetime_seconds <= MAX_SCOPED_TOKEN_SECONDS:
+        raise ValueError("A token can be valid for one minute to 90 days")
+    body = f"ufs2.{scope}.{int(time.time() + lifetime_seconds)}.{secrets.token_urlsafe(16)}"
+    return f"{body}.{_scoped_token_signature(body)}"
+
+
+def _read_scoped_token(candidate: str) -> Optional[tuple[str, int]]:
+    """(scope, expiry) of a genuine token, also if it is expired or revoked."""
+    if len(candidate) > 256 or not candidate.isascii():
+        return None
+    parts = candidate.split(".")
+    if len(parts) != 5 or parts[0] != "ufs2" or parts[1] not in ALL_SCOPES or not parts[2].isdigit() or len(parts[2]) > 12:
+        return None
+    if not safe_equals(parts[4], _scoped_token_signature(".".join(parts[:4]))):
+        return None
+    return parts[1], int(parts[2])
+
+
+def revoke_scoped_token(token: str) -> bool:
+    """End one scoped token now. Returns False if it is not a token of this installation."""
+    token = token.strip()
+    if _read_scoped_token(token) is None:
+        return False
+    if not _is_retired(token):
+        _retire(token)
+    return True
 
 
 def get_token_scopes(candidate: Optional[str]) -> set[str]:
@@ -376,14 +547,16 @@ def get_token_scopes(candidate: Optional[str]) -> set[str]:
     if safe_equals(candidate, master):
         return set(ALL_SCOPES)
 
-    for scope in ALL_SCOPES:
-        scoped = generate_scoped_token(scope)
-        if safe_equals(candidate, scoped):
-            if scope in {SCOPE_REPORTS_WRITE, SCOPE_INFERENCE_WRITE, SCOPE_ADMIN}:
-                return {scope, SCOPE_READ}
-            return {scope}
-
-    return set()
+    genuine = _read_scoped_token(candidate)
+    if genuine is None or time.time() >= genuine[1]:
+        return set()
+    try:
+        if _is_retired(candidate):
+            return set()
+    except OSError as exc:
+        logger.error("The list of revoked tokens cannot be read, access denied: %s", exc)
+        return set()
+    return {genuine[0], SCOPE_READ}
 
 
 def verify_token_scope(candidate: Optional[str], required_scope: str) -> bool:
@@ -432,8 +605,6 @@ DEFAULT_ALLOWED_ORIGINS = [
     "http://localhost:5174",
     "http://127.0.0.1:8000",
     "http://localhost:8000",
-    "http://127.0.0.1:3000",
-    "http://localhost:3000",
     "app://urbanflow",
 ]
 
@@ -455,6 +626,9 @@ def get_allowed_origins() -> list[str]:
         if origin == "*":
             logger.error("Wildcard '*' in ALLOWED_ORIGINS is prohibited. Ignoring wildcard.")
             continue
+        if not re.fullmatch(r"(https?|app)://[^/\s?#@]+", origin):  # also refuses "null" (UF-25)
+            logger.error("'%s' in ALLOWED_ORIGINS is not an address like http://localhost:5174. Ignoring it.", origin)
+            continue
         origins.append(origin)
 
     return origins if origins else list(DEFAULT_ALLOWED_ORIGINS)
@@ -468,7 +642,6 @@ DEFAULT_ALLOWED_HOSTS = [
     "localhost:5174",
     "127.0.0.1",
     "localhost",
-    "testserver",
 ]
 
 
@@ -510,17 +683,17 @@ def verify_magic_bytes(header: bytes, ext: str) -> bool:
 def validate_image_file(path: Path) -> tuple[int, int]:
     """
     Validate that the image is legitimate, decodable, and within bounded dimensions.
-    Returns (width, height) on success; raises ValueError on failure.
+    Returns (width, height) on success; raises InvalidMediaError on failure.
     """
     if not path.is_file():
-        raise ValueError("Image file does not exist.")
+        raise InvalidMediaError("Image file does not exist.")
 
     # Read header and verify magic bytes
     with path.open("rb") as f:
         header = f.read(32)
     ext = path.suffix.lower()
     if not verify_magic_bytes(header, ext):
-        raise ValueError(f"File magic signature does not match extension '{ext}'. Fake or malformed file.")
+        raise InvalidMediaError(f"File magic signature does not match extension '{ext}'. Fake or malformed file.")
 
     try:
         with Image.open(path) as img:
@@ -529,39 +702,41 @@ def validate_image_file(path: Path) -> tuple[int, int]:
         with Image.open(path) as img:
             width, height = img.size
             if width <= 0 or height <= 0:
-                raise ValueError("Image dimensions must be positive.")
+                raise InvalidMediaError("Image dimensions must be positive.")
             if width > MAX_IMAGE_WIDTH or height > MAX_IMAGE_HEIGHT:
-                raise ValueError(
+                raise InvalidMediaError(
                     f"Image dimensions ({width}x{height}) exceed maximum allowed ({MAX_IMAGE_WIDTH}x{MAX_IMAGE_HEIGHT})."
                 )
             if (width * height) > MAX_IMAGE_PIXELS:
-                raise ValueError(
+                raise InvalidMediaError(
                     f"Image total pixels ({width * height}) exceed maximum allowed ({MAX_IMAGE_PIXELS})."
                 )
             return width, height
-    except Exception as e:
-        raise ValueError(f"Image validation failed: {e}") from e
+    except InvalidMediaError as e:
+        raise InvalidMediaError(f"Image validation failed: {e}") from e
+    except Exception as e:  # the text of the image library can contain the path of the file
+        raise InvalidMediaError("Image validation failed: the picture is damaged or not a supported format.") from e
 
 
 def validate_video_file(path: Path) -> tuple[int, int, float, int]:
     """
     Validate that the video is decodable, has reasonable frame count, fps, and duration.
-    Returns (width, height, fps, frame_count) on success; raises ValueError on failure.
+    Returns (width, height, fps, frame_count) on success; raises InvalidMediaError on failure.
     """
     import cv2
 
     if not path.is_file():
-        raise ValueError("Video file does not exist.")
+        raise InvalidMediaError("Video file does not exist.")
 
     with path.open("rb") as f:
         header = f.read(32)
     ext = path.suffix.lower()
     if not verify_magic_bytes(header, ext):
-        raise ValueError(f"File magic signature does not match {ext.upper().lstrip('.')} video container. Fake or malformed file.")
+        raise InvalidMediaError(f"File magic signature does not match {ext.upper().lstrip('.')} video container. Fake or malformed file.")
 
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
-        raise ValueError("Could not open video file with OpenCV parser.")
+        raise InvalidMediaError("Could not open video file with OpenCV parser.")
 
     try:
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -570,23 +745,23 @@ def validate_video_file(path: Path) -> tuple[int, int, float, int]:
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         if width <= 0 or height <= 0:
-            raise ValueError("Invalid video frame dimensions.")
+            raise InvalidMediaError("Invalid video frame dimensions.")
         if width > MAX_VIDEO_WIDTH or height > MAX_VIDEO_HEIGHT:
-            raise ValueError(
+            raise InvalidMediaError(
                 f"Video dimensions ({width}x{height}) exceed maximum allowed ({MAX_VIDEO_WIDTH}x{MAX_VIDEO_HEIGHT})."
             )
         if fps <= 0 or fps > 120:
-            raise ValueError(f"Invalid video frame rate: {fps} fps.")
+            raise InvalidMediaError(f"Invalid video frame rate: {fps} fps.")
         if frame_count <= 0:
-            raise ValueError("Video contains no readable frames.")
+            raise InvalidMediaError("Video contains no readable frames.")
         if frame_count > MAX_VIDEO_FRAMES:
-            raise ValueError(
+            raise InvalidMediaError(
                 f"Video frame count ({frame_count}) exceeds maximum allowed ({MAX_VIDEO_FRAMES} frames)."
             )
 
         duration = frame_count / fps
         if duration > MAX_VIDEO_DURATION_SECONDS:
-            raise ValueError(
+            raise InvalidMediaError(
                 f"Video duration ({duration:.1f}s) exceeds maximum allowed ({MAX_VIDEO_DURATION_SECONDS}s)."
             )
 
@@ -594,7 +769,7 @@ def validate_video_file(path: Path) -> tuple[int, int, float, int]:
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_count // 2)
         ret, frame = cap.read()
         if not ret or frame is None:
-            raise ValueError("Video frame decoding failed at representative frame.")
+            raise InvalidMediaError("Video frame decoding failed at representative frame.")
 
         return width, height, fps, frame_count
     finally:
@@ -602,10 +777,38 @@ def validate_video_file(path: Path) -> tuple[int, int, float, int]:
 
 
 # --- 4. Model Integrity Verification (SEC-RES-01) ---
-ALLOW_CUSTOM_UNPINNED_MODELS = (
-    os.getenv("ALLOW_CUSTOM_UNPINNED_MODELS", "false").strip().lower() in ("true", "1")
-)
+MAX_MODEL_BYTES = 1024**3  # the largest YOLOv8 model has 130 MB
 CUSTOM_TRUSTED_MODEL_SHA256 = os.getenv("CUSTOM_TRUSTED_MODEL_SHA256", "").strip().lower()
+
+
+@contextlib.contextmanager
+def model_file_locked(model_path: Path):
+    """
+    On Windows nobody can change, replace or delete the model file in here, so the file that is loaded is the file
+    whose checksum was compared (CM-4). Other systems have no such lock.
+    """
+    handle = None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        # GENERIC_READ, others may only read (FILE_SHARE_READ), OPEN_EXISTING
+        handle = kernel32.CreateFileW(str(model_path), 0x80000000, 1, None, 3, 0, None)
+        if handle == wintypes.HANDLE(-1).value:
+            handle, code = None, ctypes.get_last_error()
+            if code not in (2, 3):  # a missing file is reported by verify_model_integrity()
+                raise OSError(code, "The model file is being changed by another program.")
+    try:
+        yield
+    finally:
+        if handle is not None:
+            kernel32.CloseHandle(handle)
 
 
 def verify_model_integrity(model_path: Path) -> bool:
@@ -619,6 +822,9 @@ def verify_model_integrity(model_path: Path) -> bool:
     if not model_path.is_file():
         return False
     name = model_path.name.lower()
+    if model_path.stat().st_size > MAX_MODEL_BYTES:
+        logger.error("Model '%s' is larger than %s MB and was not opened.", name, MAX_MODEL_BYTES // 1024**2)
+        return False
 
     h = hashlib.sha256()
     with model_path.open("rb") as f:
@@ -652,7 +858,7 @@ def verify_model_integrity(model_path: Path) -> bool:
         )
         return False
 
-    allow_custom = os.getenv("ALLOW_CUSTOM_UNPINNED_MODELS", "").strip().lower() in ("true", "1") or ALLOW_CUSTOM_UNPINNED_MODELS
+    allow_custom = os.getenv("ALLOW_CUSTOM_UNPINNED_MODELS", "").strip().lower() in ("true", "1")
     if not allow_custom:
         logger.error(
             "Security rejection: Model '%s' (SHA-256: %s) is unpinned. "
@@ -836,12 +1042,86 @@ class ProcessSharedRateLimiter:
 
 GLOBAL_RATE_LIMITER = ProcessSharedRateLimiter()
 
+
+def _network(text: str):
+    network = ipaddress.ip_network(text, strict=False)
+    if network.prefixlen == 0:
+        raise ValueError("this would trust every computer")
+    return network
+
+
+@functools.lru_cache(maxsize=8)
+def _trusted_proxies(setting: str) -> tuple:
+    """The networks of URBANFLOW_TRUSTED_PROXIES. One wrong entry makes the whole setting invalid: then no proxy is trusted."""
+    try:
+        return tuple(_network(part.strip()) for part in setting.split(",") if part.strip())
+    except ValueError as exc:
+        logger.error("URBANFLOW_TRUSTED_PROXIES is not valid (%s). No proxy is trusted.", exc)
+        return ()
+
+
+def _address(text: str):
+    """IPv4 or IPv6 address, also written with a port. None if it is something else."""
+    text = text.strip()
+    if text.startswith("["):
+        text = text[1:].partition("]")[0]
+    elif text.count(":") == 1:
+        text = text.partition(":")[0]
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    return getattr(address, "ipv4_mapped", None) or address
+
+
+def client_identity(peer: Optional[str], forwarded_for: Iterable[str] = ()) -> str:
+    """
+    Who is counted for a rate limit (UF-09). `peer` is the address of the connection, `forwarded_for` the values of
+    X-Forwarded-For. Everybody can send that header, so it counts only if the connection comes from a proxy that is
+    named in URBANFLOW_TRUSTED_PROXIES (addresses or networks, separated by commas). By default there is none.
+    """
+    if not peer:
+        return "unknown"
+    chain = [part for value in forwarded_for for part in value.split(",")]
+    address = _address(peer)
+    if chain and any(part.strip() == peer or (address and _address(part) == address) for part in chain):
+        # A web server that trusts the header itself (uvicorn without --no-proxy-headers) has already replaced the
+        # address of the connection by one from the header. The real one is lost, so all of these share one limit.
+        return "forwarded-unverified"
+    trusted = _trusted_proxies(os.getenv("URBANFLOW_TRUSTED_PROXIES", "").strip())
+
+    def is_proxy(ip) -> bool:
+        return any(ip.version == net.version and ip in net for net in trusted)
+
+    if address and is_proxy(address):
+        # Each proxy adds the address it saw at the end. The last one that is no proxy of ours is the client;
+        # what stands before it was sent by the client and proves nothing.
+        for part in reversed(chain):
+            candidate = _address(part)
+            if candidate is None:
+                break
+            address = candidate
+            if not is_proxy(candidate):
+                break
+    if address is None:
+        return peer[:64]
+    if address.version == 6 and not address.is_loopback:
+        # One customer gets a whole /64 network and could change its address for each request
+        return str(ipaddress.ip_network((address, 64), strict=False))
+    return str(address)
+
+
 # Default rate limits: (max_requests, window_seconds)
 RATE_LIMIT_DEFAULTS = {
     "inference": (10, 60),    # 10 image/video analyses per minute
     "simulate": (30, 60),     # 30 simulations per minute
     "reports": (60, 60),      # 60 report operations per minute
     "general": (120, 60),     # 120 general requests per minute
+    "session": (120, 60),     # is this browser signed in?
+    "session_login": (10, 60),  # sign-in attempts
+    "auth_failure": (30, 60),  # requests without valid credentials. Valid ones are never held up by this (UF-09)
+    "camera_check": (300, 60),# picture health of the junction cameras
+    "camera_count": (20, 60), # vehicle counts from a junction camera picture
     "vit_control": (240, 60), # live VIT campus signal control, one request covers every junction
 }
 
@@ -849,7 +1129,12 @@ RATE_LIMIT_DEFAULTS = {
 # --- 6. Inference Concurrency Control ---
 class InferenceConcurrencyManager:
     def __init__(self, max_concurrent: int = MAX_CONCURRENT_INFERENCES):
-        self._semaphore = threading.Semaphore(max_concurrent)
+        self.resize(max_concurrent)
+
+    def resize(self, max_concurrent: int):
+        """Set the limit. Call it only at startup, while no permit is taken."""
+        # Bounded: one release too many must not raise the limit
+        self._semaphore = threading.BoundedSemaphore(max_concurrent)
         self._max = max_concurrent
 
     def acquire(self, timeout: float = 2.0) -> bool:
@@ -866,7 +1151,7 @@ GLOBAL_INFERENCE_MANAGER = InferenceConcurrencyManager()
 
 
 # --- 7. Atomic Report Persistence with Versioning & Audit History ---
-_report_file_lock = threading.Lock()
+_report_file_lock = threading.RLock()  # held by update_saved_report() while it reads, changes and writes
 
 
 def read_report_atomic(report_path: Path, max_retries: int = 5, backoff: float = 0.05) -> dict:
@@ -882,6 +1167,25 @@ def read_report_atomic(report_path: Path, max_retries: int = 5, backoff: float =
                 if attempt == max_retries - 1:
                     raise
                 time.sleep(backoff * (attempt + 1))
+
+
+class DamagedReportError(ValueError):
+    """The file of a saved report cannot be used any more."""
+
+
+def open_report(report_path: Path) -> dict:
+    """A saved report with everything that is needed to plan again, or DamagedReportError (UF-22)."""
+    try:
+        report = read_report_atomic(report_path)
+        counts = report["counts"]
+        usable = set(counts) == {"North", "South", "East", "West"} and all(type(n) is int and n >= 0 for n in counts.values())
+        usable = usable and all(isinstance(report[key], str) for key in ("junction_name", "source", "analysed_at"))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        logger.error("The report file '%s' is damaged: %s", report_path.name, type(exc).__name__)
+        usable = False
+    if not usable:
+        raise DamagedReportError("This saved report is damaged. Please analyse the junction again.")
+    return report
 
 
 def sanitize_junction_name(name: Optional[str]) -> str:
@@ -950,8 +1254,54 @@ def save_report_atomic(report: dict, report_dir: Path, source_channel: str = "ap
             if os.path.exists(temp_path):
                 os.remove(temp_path)
             raise
+        if version == 1:
+            _drop_oldest_reports(report_dir)
 
     return report
+
+
+def _drop_oldest_reports(report_dir: Path) -> None:
+    """Every new report counts, also those of simulations. The periodic cleanup alone would let them pile up (UF-11)."""
+    reports = [p for p in report_dir.glob("*.json") if not p.name.startswith("tmp_")]
+    if len(reports) <= MAX_REPORTS_COUNT:
+        return
+
+    for path in sorted(reports, key=file_time)[: len(reports) - MAX_REPORTS_COUNT]:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("Could not delete report %s: %s", path, exc)
+
+
+def file_time(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:  # just deleted by another job or program
+        return 0.0
+
+
+def result_cache_dir() -> Path:
+    """Results and pictures of analysed videos, so that the same video is not analysed twice."""
+    custom = os.getenv("URBANFLOW_RESULT_CACHE_DIR", "").strip()
+    return Path(custom) if custom else resolve_data_dir() / ".analysis_cache"
+
+
+def is_real_folder(path: Path) -> bool:
+    """A folder, and not a link or junction that leads to a folder somewhere else (UF-12)."""
+    if not path.is_dir() or path.is_symlink():
+        return False
+    if hasattr(os.path, "isjunction"):
+        return not os.path.isjunction(path)
+    # Python 3.10 and 3.11
+    return getattr(os.lstat(path), "st_reparse_tag", 0) != getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+
+
+def cached_results() -> list[Path]:
+    """Only files with the name of a cache entry, because the folder can be any folder of the user."""
+    folder = result_cache_dir()
+    if not is_real_folder(folder):
+        return []
+    return [p for p in folder.iterdir() if re.fullmatch(r"[0-9a-f]{40}\.(json|jpg)", p.name) and p.is_file()]
 
 
 # --- 8. Storage Accounting, Retention & Quota Enforcement (R4) ---
@@ -1057,6 +1407,16 @@ def calculate_storage_usage(dirs: Optional[list[Path]] = None) -> int:
     return total
 
 
+def _cache_usage() -> int:
+    total = 0
+    for item in cached_results():
+        try:
+            total += item.stat().st_size
+        except OSError:  # just deleted
+            pass
+    return total
+
+
 class StorageManager:
     """
     Manages disk space accounting, concurrent reservations, and enforcement
@@ -1078,6 +1438,7 @@ class StorageManager:
         self._lock = threading.Lock()
         self._reservations: dict[str, int] = {}
         self._active_files: set[str] = set()
+        self._held: dict[str, Any] = {}
 
     @property
     def upload_dir(self) -> Path:
@@ -1107,7 +1468,7 @@ class StorageManager:
         return get_default_tracked_dirs(self.upload_dir, self.report_dir, self._custom_data_dir)
 
     def calculate_usage(self) -> int:
-        return calculate_storage_usage(self.get_tracked_dirs())
+        return calculate_storage_usage(self.get_tracked_dirs()) + _cache_usage()
 
     def get_status(self) -> dict:
         used = self.calculate_usage()
@@ -1181,9 +1542,68 @@ class StorageManager:
         with self._lock:
             self._active_files.add(str(filepath.resolve()))
 
+    def hold(self, filepath: Path):
+        """
+        Keep a complete file open until unmark_active(), so that the cleanup of another program that uses the same
+        folder (web version and desktop app) does not delete it. Windows refuses to delete a file that is open here;
+        elsewhere the lock says so. Both end with the process, also after a crash.
+        """
+        handle = filepath.open("rb")
+        if fcntl:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+        with self._lock:
+            old = self._held.pop(str(filepath.resolve()), None)
+            self._held[str(filepath.resolve())] = handle
+        if old:
+            old.close()
+
+    def active_files(self) -> set[str]:
+        with self._lock:
+            return set(self._active_files)
+
     def unmark_active(self, filepath: Path):
         with self._lock:
             self._active_files.discard(str(filepath.resolve()))
+            handle = self._held.pop(str(filepath.resolve()), None)
+        if handle:
+            handle.close()
+
+
+def _is_held(path: Path) -> bool:
+    """Is this file held open by a job, perhaps of another program? See StorageManager.hold()."""
+    try:
+        if fcntl:
+            with path.open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            os.rename(path, path)  # changes nothing, but fails while the file is open elsewhere
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _deletable_uploads(upload_dir: Path, active: set[str]) -> list[Path]:
+    """Uploads and pictures that belong to no running job. Pictures are named after their upload: <upload>-...jpg"""
+    files = [p for p in upload_dir.glob("*") if p.is_file() and p.name != ".gitkeep"]
+    busy = {Path(name).stem for name in active}
+    busy |= {p.stem for p in files if "-" not in p.stem and p.stem not in busy and _is_held(p)}
+    return [p for p in files if str(p.resolve()) not in active and p.stem not in busy and p.name.partition("-")[0] not in busy]
+
+
+def _delete_partial_files(folder: Path, *patterns: str) -> int:
+    """Files that were being written when the program ended. Complete files never have these names."""
+    freed = 0
+    for item in (p for pattern in patterns for p in folder.glob(pattern)):
+        try:
+            st = item.lstat()
+            if st.st_mtime < time.time() - PARTIAL_FILE_SECONDS:
+                item.unlink(missing_ok=True)
+                freed += st.st_size
+        except OSError as e:
+            logger.debug("Could not delete partial file %s: %s", item, e)
+    return freed
 
 
 def cleanup_storage(
@@ -1199,7 +1619,8 @@ def cleanup_storage(
     and evicts oldest eligible non-expired files if needed to enforce the 500 MB storage cap.
     Guarantees active processing files are never deleted.
     """
-    active = active_files or set()
+    # Without a list, protect the files that running jobs have marked
+    active = GLOBAL_STORAGE_MANAGER.active_files() if active_files is None else active_files
     now = time.time()
     upload_threshold = now - (UPLOAD_RETENTION_HOURS * 3600)
     report_threshold = now - (REPORT_RETENTION_HOURS * 3600)
@@ -1207,25 +1628,36 @@ def cleanup_storage(
     deleted_reports = 0
     freed_bytes = 0
 
+    # Nothing outside the folders of the app may ever be deleted (UF-12)
+    for folder in (upload_dir, report_dir, result_cache_dir()):
+        if folder.is_dir() and not is_real_folder(folder):
+            logger.error("%s is a link to another folder. It is not cleaned up.", folder)
+    clean_uploads, clean_reports = is_real_folder(upload_dir), is_real_folder(report_dir)
+    if clean_uploads:
+        freed_bytes += _delete_partial_files(upload_dir, ".tmp_*", "staging_*.tmp")
+    if clean_reports:
+        freed_bytes += _delete_partial_files(report_dir, "tmp_*.json")
+    if is_real_folder(result_cache_dir()):
+        freed_bytes += _delete_partial_files(result_cache_dir(), "tmp_*.part")
+
     # 1. Clean expired uploads
-    if upload_dir.is_dir():
-        for item in upload_dir.glob("*"):
-            if item.is_file() and item.name != ".gitkeep" and str(item.resolve()) not in active:
-                try:
-                    st = item.stat()
-                    if st.st_mtime < upload_threshold:
-                        size = st.st_size
-                        item.unlink(missing_ok=True)
-                        deleted_uploads += 1
-                        freed_bytes += size
-                except Exception as e:
-                    logger.debug("Could not delete upload %s: %s", item, e)
+    if clean_uploads:
+        for item in _deletable_uploads(upload_dir, active):
+            try:
+                st = item.stat()
+                if st.st_mtime < upload_threshold:
+                    size = st.st_size
+                    item.unlink(missing_ok=True)
+                    deleted_uploads += 1
+                    freed_bytes += size
+            except Exception as e:
+                logger.debug("Could not delete upload %s: %s", item, e)
 
     # 2. Clean expired reports
-    if report_dir.is_dir():
+    if clean_reports:
         report_files = sorted(
             [p for p in report_dir.glob("*.json") if p.is_file() and str(p.resolve()) not in active],
-            key=lambda p: p.stat().st_mtime,
+            key=file_time,
         )
         for item in report_files:
             try:
@@ -1241,7 +1673,7 @@ def cleanup_storage(
         # Enforce max report count
         remaining_reports = sorted(
             [p for p in report_dir.glob("*.json") if p.is_file() and str(p.resolve()) not in active],
-            key=lambda p: p.stat().st_mtime,
+            key=file_time,
         )
         if len(remaining_reports) > MAX_REPORTS_COUNT:
             excess = len(remaining_reports) - MAX_REPORTS_COUNT
@@ -1254,15 +1686,28 @@ def cleanup_storage(
                 except Exception:
                     pass
 
-    # 3. If storage still exceeds MAX_STORAGE_BYTES or target_free_bytes > 0:
-    # Evict oldest uploads first
     tracked_dirs = get_default_tracked_dirs(upload_dir, report_dir, data_dir)
-    current_total = calculate_storage_usage(tracked_dirs)
+    current_total = calculate_storage_usage(tracked_dirs) + _cache_usage()
     max_threshold = max_bytes - target_free_bytes
-    if current_total > max_threshold and upload_dir.is_dir():
+
+    # 3. Cached results contain pictures of the uploads, so they are kept no longer than those. If space is needed,
+    # they go first: they only save time.
+    for item in sorted(cached_results(), key=file_time):
+        try:
+            st = item.stat()
+            if st.st_mtime < upload_threshold or current_total > max_threshold:
+                item.unlink(missing_ok=True)
+                freed_bytes += st.st_size
+                current_total -= st.st_size
+        except OSError as e:
+            logger.debug("Could not delete cached result %s: %s", item, e)
+
+    # 4. If storage still exceeds MAX_STORAGE_BYTES or target_free_bytes > 0:
+    # Evict oldest uploads first
+    if current_total > max_threshold and clean_uploads:
         candidate_uploads = sorted(
-            [p for p in upload_dir.glob("*") if p.is_file() and p.name != ".gitkeep" and str(p.resolve()) not in active],
-            key=lambda p: p.stat().st_mtime,
+            _deletable_uploads(upload_dir, active),
+            key=file_time,
         )
         for item in candidate_uploads:
             if current_total <= max_threshold:
@@ -1280,7 +1725,7 @@ def cleanup_storage(
         "deleted_uploads": deleted_uploads,
         "deleted_reports": deleted_reports,
         "freed_bytes": freed_bytes,
-        "current_usage_bytes": calculate_storage_usage(tracked_dirs),
+        "current_usage_bytes": calculate_storage_usage(tracked_dirs) + _cache_usage(),
     }
 
 

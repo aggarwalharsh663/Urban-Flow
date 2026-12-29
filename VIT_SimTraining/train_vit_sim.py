@@ -8,6 +8,7 @@
 """Train and evaluate yolov8s on incoming-facing VIT_Campus_Sim CCTV clips."""
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import cv2
 import torch
 from ultralytics import YOLO
 
-ROOT = Path(r"C:\Users\HARSH AGGARWAL\.gemini\antigravity\scratch\Urban-Flow")
+ROOT = Path(__file__).resolve().parents[1]
 KIT = ROOT / "VIT_SimTraining"
 CLIPS = sorted((KIT / "clips").glob("VIT-Cam-*.mp4"))
 WORK = KIT / "dataset"
@@ -35,6 +36,15 @@ COCO_80 = (
 COCO_80 = [c.replace("_", " ") for c in COCO_80]
 
 
+def trusted_weights(name):
+    """A stock model whose checksum is right. YOLO() would download a missing file and load it unchecked (FL-5)."""
+    sys.path.insert(0, str(BACKEND))
+    from security_config import verify_model_integrity
+    if not verify_model_integrity(BACKEND / name):
+        sys.exit(f"{BACKEND / name} is missing or is not the expected file.")
+    return str(BACKEND / name)
+
+
 def main():
     t_start = time.time()
     if WORK.exists():
@@ -43,7 +53,7 @@ def main():
         (WORK / "images" / sp).mkdir(parents=True, exist_ok=True)
         (WORK / "labels" / sp).mkdir(parents=True, exist_ok=True)
 
-    teacher = YOLO(str(BACKEND / "yolov8m.pt"))
+    teacher = YOLO(trusted_weights("yolov8m.pt"))
     torch.set_num_threads(min(16, os.cpu_count() or 8))
 
     counts = {"train": 0, "val": 0}
@@ -114,12 +124,12 @@ def main():
     print(f"Dataset ready: train={counts['train']} imgs ({boxes_total['train']} boxes), val={counts['val']} imgs ({boxes_total['val']} boxes)", flush=True)
 
     # Baseline val on stock yolov8s.pt
-    stock = YOLO(str(BACKEND / "yolov8s.pt"))
+    stock = YOLO(trusted_weights("yolov8s.pt"))
     m_stock = stock.val(data=str(data_yaml), imgsz=640, batch=8, verbose=False, plots=False)
     print(f"STOCK_VAL mAP50={m_stock.box.map50:.4f} mAP50_95={m_stock.box.map:.4f} P={m_stock.box.mp:.4f} R={m_stock.box.mr:.4f}", flush=True)
 
     # Fine-tune yolov8s.pt on VIT_Campus_Sim
-    student = YOLO(str(BACKEND / "yolov8s.pt"))
+    student = YOLO(trusted_weights("yolov8s.pt"))
     student.train(
         data=str(data_yaml),
         epochs=8,

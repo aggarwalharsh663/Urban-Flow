@@ -38,6 +38,7 @@ import {
 } from "./corridorSchema.js";
 import { mapJunctionIds, toSimulatorCorridorPayload } from "./corridorBridge.js";
 import { buildSynchronizedOverlay } from "./corridorSync.js";
+import { authFetch } from "../../lib/session";
 
 const CONGESTION_COLORS = {
   Low: "#22c55e",
@@ -96,6 +97,23 @@ export function createOfflineGridLayer(L, theme = "dark") {
     },
   });
   return new OfflineGridLayer({ attribution: "UrbanFlow Local Offline Grid" });
+}
+
+// Leaflet shows a plain string as HTML. Names come from input fields and from the simulator, so every tooltip is an
+// element that holds them as text (FM-4).
+function tooltipContent(lines, { title = false } = {}) {
+  const box = document.createElement("div");
+  lines.forEach((line, index) => {
+    if (index) box.append(document.createElement("br"));
+    if (title && index === 0) {
+      const heading = document.createElement("strong");
+      heading.textContent = line;
+      box.append(heading);
+    } else {
+      box.append(line);
+    }
+  });
+  return box;
 }
 
 export default function CorridorMap({
@@ -177,7 +195,7 @@ export default function CorridorMap({
 
     async function pollSim() {
       try {
-        const res = await fetch("/api/simulator/state", { credentials: "include" });
+        const res = await authFetch("/api/simulator/state", { credentials: "include" });
         if (!res.ok) return;
         const data = await res.json();
         if (!active) return;
@@ -201,7 +219,7 @@ export default function CorridorMap({
       }
 
       try {
-        const obsRes = await fetch("/api/v1/traffic-input/status", { credentials: "include" });
+        const obsRes = await authFetch("/api/v1/traffic-input/status", { credentials: "include" });
         if (obsRes.ok) {
           const obsData = await obsRes.json();
           if (active && obsData?.active_source) {
@@ -231,7 +249,7 @@ export default function CorridorMap({
       if (found) onSelectJunction({ ...found, simulator_junction_id: mappedSimId });
     }
     if (simStatus.connected && mappedSimId && typeof fetch !== "undefined") {
-      fetch("/api/simulator/select_junction", {
+      authFetch("/api/simulator/select_junction", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -244,7 +262,7 @@ export default function CorridorMap({
     setTrafficSource(nextSource);
     if (typeof fetch === "undefined") return;
     try {
-      const res = await fetch("/api/v1/traffic-input/source", {
+      const res = await authFetch("/api/v1/traffic-input/source", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -269,7 +287,7 @@ export default function CorridorMap({
     }
     if (typeof fetch === "undefined") return;
     try {
-      const res = await fetch("/api/simulator/corridor", {
+      const res = await authFetch("/api/simulator/corridor", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -355,6 +373,8 @@ export default function CorridorMap({
       useOnlineTiles && !offlineOnly && (typeof navigator === "undefined" || navigator.onLine !== false);
 
     if (canTryOnline) {
+      // The Content-Security-Policy of the app refuses these pictures on purpose, so the offline map appears instead:
+      // they would tell OpenStreetMap where the junctions are (FM-1, see SECURITY.md section 9).
       const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
         attribution: "&copy; OpenStreetMap contributors",
@@ -410,7 +430,9 @@ export default function CorridorMap({
         }
       );
       line.bindTooltip(
-        `${road.road_id}: ${road.distance_meters}m · ${road.direction} · ${road.estimated_speed_mps} m/s`,
+        tooltipContent([
+          `${road.road_id}: ${road.distance_meters}m · ${road.direction} · ${road.estimated_speed_mps} m/s`,
+        ]),
         { sticky: true }
       );
       line.addTo(group);
@@ -425,7 +447,9 @@ export default function CorridorMap({
         opacity: 0.95,
       });
       emgLine.bindTooltip(
-        `Ambulance Priority Corridor (${ambulancePath.totalMeters}m · ~${ambulancePath.etaSeconds}s ETA)`,
+        tooltipContent([
+          `Ambulance Priority Corridor (${ambulancePath.totalMeters}m · ~${ambulancePath.etaSeconds}s ETA)`,
+        ]),
         { sticky: true }
       );
       emgLine.addTo(group);
@@ -452,7 +476,14 @@ export default function CorridorMap({
       const simIdLabel = syncedJ?.simId ? ` / ${syncedJ.simId}` : "";
 
       marker.bindTooltip(
-        `<strong>${j.junction_id}${simIdLabel} — ${j.name}</strong><br/>Congestion: ${j.congestion_level}<br/>Signal: ${liveSignal}`,
+        tooltipContent(
+          [
+            `${j.junction_id}${simIdLabel} — ${j.name}`,
+            `Congestion: ${j.congestion_level}`,
+            `Signal: ${liveSignal}`,
+          ],
+          { title: true }
+        ),
         { direction: "top" }
       );
       marker.on("click", () => handleSelectJunction(j.junction_id));
@@ -468,7 +499,7 @@ export default function CorridorMap({
         opacity: 0.72,
         dashArray: "8, 6",
       })
-        .bindTooltip(`Platoon ${pl.sourceSim} → ${pl.destSim} (N_arr≈${pl.arrivals})`)
+        .bindTooltip(tooltipContent([`Platoon ${pl.sourceSim} → ${pl.destSim} (N_arr≈${pl.arrivals})`]))
         .addTo(group);
     }
 
@@ -490,7 +521,7 @@ export default function CorridorMap({
         fillColor: veh.isEmergency ? "#ef4444" : "#38bdf8",
         fillOpacity: 0.95,
       })
-        .bindTooltip(`${veh.id} (${veh.vclass}) • ${Number(veh.speed).toFixed(1)} m/s`)
+        .bindTooltip(tooltipContent([`${veh.id} (${veh.vclass}) • ${Number(veh.speed).toFixed(1)} m/s`]))
         .addTo(group);
     }
 

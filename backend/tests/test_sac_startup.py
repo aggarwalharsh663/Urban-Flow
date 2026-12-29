@@ -111,5 +111,8 @@ def test_updater_launches_electron_not_urban_flow_exe():
     with open(updater_path, "r", encoding="utf-8", errors="ignore") as f:
         content = f.read()
 
-    assert "Urban Flow.exe" not in content, "updater.cs must not reference Urban Flow.exe"
+    # Its only mention is the list of files that a signed update may replace (UF-08)
+    allowlist = 'Programs = { "Urban Flow.exe", "updater.exe" };'
+    assert content.count(allowlist) == 1
+    assert "Urban Flow.exe" not in content.replace(allowlist, ""), "updater.cs must not start Urban Flow.exe"
     assert "LaunchElectron(targetDir)" in content, "updater.cs must restart the app via LaunchElectron"

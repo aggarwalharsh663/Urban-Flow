@@ -28,6 +28,17 @@ if errorlevel 1 (
 
 echo Urban Flow.exe built successfully.
 
-powershell -NoProfile -Command "$now = Get-Date; $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.HasPrivateKey -and ($_.Issuer -ne $_.Subject) -and ($_.NotAfter -gt $now) -and ($_.NotBefore -le $now) } | Select-Object -First 1; if ($cert) { Set-AuthenticodeSignature -FilePath 'Urban Flow.exe' -Certificate $cert | Out-Null; Write-Host 'Urban Flow.exe signed with:' $cert.Thumbprint }; Unblock-File -Path 'Urban Flow.exe' -ErrorAction SilentlyContinue"
+REM The public key for updates is built into updater.exe. Without a key it refuses every update (UF-08).
+set "UPDATE_KEY="
+if exist "update_public_key.xml" set "UPDATE_KEY=/resource:update_public_key.xml,update_public_key.xml"
+if not defined UPDATE_KEY echo [WARNING] update_public_key.xml is missing. This updater.exe will refuse every update.
+"%CSC_EXE%" /nologo /target:winexe /platform:x64 /optimize+ /win32manifest:app.manifest /win32icon:frontend\public\favicon.ico /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll %UPDATE_KEY% /out:"updater.exe" updater.cs
+if errorlevel 1 (
+    echo [ERROR] Compilation of the updater failed.
+    exit /b 1
+)
+echo updater.exe built successfully.
+
+echo These files are not signed. Signing belongs to a production build, see "Windows code signing" in SECURITY.md.
 
 endlocal

@@ -46,7 +46,7 @@ async function runMockViteDevInstance() {
   const devServer = http.createServer((req, res) => {
     // Dev Proxy Route (/api and /uploads)
     if (req.url.startsWith('/api/') || req.url.startsWith('/uploads/')) {
-      const devToken = process.env.URBAN_FLOW_DEV_TOKEN || process.env.VITE_API_TOKEN;
+      const devToken = process.env.URBAN_FLOW_DEV_TOKEN;
       const upstreamReq = http.request(
         {
           hostname: '127.0.0.1',

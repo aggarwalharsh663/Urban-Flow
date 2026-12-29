@@ -9,11 +9,15 @@
 
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { parseErrorMessage } from "../../lib/error-parser";
+import { authFetch, signInFromLink, signOut } from "../../lib/session";
+import Media from "./Media.jsx";
 import VitLive from "./VitLive.jsx";
+import { assignClips, plainMarkdown } from "./clipDirection.js";
+import ZonePanel from "./ZonePanel.jsx";
 import {
   AlertTriangle, ArrowDown, ArrowDownLeft, ArrowUp, ArrowUpRight, BarChart3,
   CarFront, ChevronRight, CircleHelp, Clock3, Download, FileImage,
-  FileVideo2, Gauge, Info, LoaderCircle, MapPin, Moon, RotateCcw, ShieldCheck, Sun, SlidersHorizontal,
+  FileVideo2, Gauge, Info, LoaderCircle, LogOut, MapPin, Moon, RotateCcw, ShieldCheck, Sun, SlidersHorizontal,
   Sparkles, UploadCloud, Video, Film, X,
 } from "lucide-react";
 
@@ -29,26 +33,17 @@ const PRESETS = {
   "Low night traffic": { North: 2, South: 1, East: 2, West: 1 },
 };
 
-function getAuthToken() {
-  // W-01: Master token inlining eliminated. In browser dev mode, API requests are
-  // proxied through the Vite dev server which attaches authentication server-side.
-  // In desktop Electron mode, operations are handled natively in the main process over portless IPC.
-  return "";
-}
-
+// UF-01 / W-01: this code never holds a token. A browser is signed in through an HttpOnly session cookie
+// (see lib/session.js). The desktop app handles operations in its main process over portless IPC.
 async function request(url, options = {}) {
   const fullUrl = url.startsWith("http") ? url : `${API}${url}`;
-  const token = getAuthToken();
   const headers = new Headers(options.headers || {});
-  if (token && !headers.has("X-API-Token")) {
-    headers.set("X-API-Token", token);
-  }
   const isAnalysis = url.includes("/analyse") || (typeof FormData !== "undefined" && options.body instanceof FormData);
   // Whole-clip video tracking (single and 4-direction) can take several minutes on CPU.
   const defaultTimeout = url.includes("/analyse-multi-video") ? 600000 : isAnalysis ? 330000 : 30000;
   const timeoutMs = options.timeout || defaultTimeout;
   const signal = options.signal || (typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined);
-  const response = await fetch(fullUrl, { ...options, headers, signal });
+  const response = await authFetch(fullUrl, { ...options, headers, signal });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = parseErrorMessage(body, response.status, "The request could not be completed.");
@@ -75,7 +70,7 @@ function downloadReport(report) {
   const y = report.yellow_seconds ?? report.cycle?.yellow_seconds_per_phase ?? 3;
   const fullCycle = report.cycle?.estimated_full_cycle_seconds ?? report.cycle?.total_green_seconds ?? 120;
   const lines = [
-    `# Adaptive Traffic Signal Plan — ${report.junction_name}`,
+    `# Adaptive Traffic Signal Plan — ${plainMarkdown(report.junction_name)}`,
     "",
     `- Analysed: ${formatDate(report.analysed_at)}`,
     `- Input: ${report.source}`,
@@ -121,7 +116,7 @@ function DirectionIcon({ direction, size = 18 }) {
   return <Icon size={size} strokeWidth={2.2} />;
 }
 
-function Header({ health, theme, onToggleTheme, activeNav = "dashboard", onNavClick }) {
+function Header({ health, theme, onToggleTheme, activeNav = "dashboard", onNavClick, onSignOut }) {
   const apiAvailable = health?.apiAvailable;
 
   const handleNavClick = (e, targetId, navKey) => {
@@ -197,6 +192,12 @@ function Header({ health, theme, onToggleTheme, activeNav = "dashboard", onNavCl
           {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
           <span>{theme === "dark" ? "Light" : "Dark"}</span>
         </button>
+        {health?.signedIn && (
+          <button className="theme-toggle" type="button" onClick={onSignOut} title="Sign out of Urban Flow in this browser">
+            <LogOut size={15} />
+            <span>Sign out</span>
+          </button>
+        )}
         <div
           className={`local-status ${
             health?.authRequired
@@ -220,7 +221,7 @@ function Header({ health, theme, onToggleTheme, activeNav = "dashboard", onNavCl
             : !apiAvailable
             ? "API unavailable"
             : health?.authRequired
-            ? "Authentication required: Check local dev token configuration"
+            ? "Not signed in"
             : !health.computerVisionReady
             ? "Simulation ready · vision setup needed"
             : !health.modelAvailable
@@ -313,7 +314,7 @@ function Dashboard({ report, setJunctionName, onNavClick }) {
         <div className="hero-copy">
           <div className="eyebrow"><span className="eyebrow-line" />LOCAL COMPUTER VISION <span className="eyebrow-tag">INTELLIGENT TRAFFIC CONTROL</span></div>
           <h1>Adaptive Traffic<br /><span>Signal System</span></h1>
-          <p className="hero-subtitle">Autonomous intersection timing optimization powered by local computer vision and deterministic phase allocation.</p>
+          <p className="hero-subtitle">Suggested intersection timings from local computer vision and deterministic phase allocation.</p>
           <div className="hero-actions">
             <a className="button button-primary" href="#analysis" onClick={(e) => handleScrollTo(e, "analysis", "analysis")}><Sparkles size={16} />Analyse a junction<ChevronRight size={16} /></a>
             <a className="text-link" href="#how-it-works" onClick={(e) => handleScrollTo(e, "how-it-works", "analysis")}>How it works <ArrowDown size={14} /></a>
@@ -597,43 +598,11 @@ function MultiVideoAnalysis({ onReport, junctionName, greenBudget = 120, onBudge
     }
     setError("");
 
-    const newFiles = { ...files };
-    const unassignedFiles = [];
-    const assignedDirections = new Set();
-
-    // 1. Directional keyword matching (e.g. north, south, east, west, cam1..4, _n_)
-    for (const file of fileArray) {
-      const name = file.name.toLowerCase();
-      let matchedDir = null;
-      if (name.includes("north") || name.includes("_n_") || name.includes("-n-") || name.includes("cam1") || name.includes("cam_1")) {
-        matchedDir = "North";
-      } else if (name.includes("south") || name.includes("_s_") || name.includes("-s-") || name.includes("cam2") || name.includes("cam_2")) {
-        matchedDir = "South";
-      } else if (name.includes("east") || name.includes("_e_") || name.includes("-e-") || name.includes("cam3") || name.includes("cam_3")) {
-        matchedDir = "East";
-      } else if (name.includes("west") || name.includes("_w_") || name.includes("-w-") || name.includes("cam4") || name.includes("cam_4")) {
-        matchedDir = "West";
-      }
-
-      if (matchedDir && !assignedDirections.has(matchedDir)) {
-        newFiles[matchedDir] = file;
-        assignedDirections.add(matchedDir);
-      } else {
-        unassignedFiles.push(file);
-      }
-    }
-
-    // 2. Sequential assignment for remaining unassigned files into empty directions
-    const emptyDirections = DIRECTIONS.filter((d) => !assignedDirections.has(d));
-    unassignedFiles.forEach((file, idx) => {
-      if (idx < emptyDirections.length) {
-        const dir = emptyDirections[idx];
-        newFiles[dir] = file;
-        assignedDirections.add(dir);
-      }
-    });
-
+    const { files: newFiles, notUsed } = assignClips(fileArray, files);
     setFiles(newFiles);
+    if (notUsed.length) {
+      setError(`Not used: ${notUsed.map((f) => f.name).join(", ")}. Each direction takes one clip. Clear a direction first, or choose the clip there.`);
+    }
   };
 
   const clearAllFiles = () => {
@@ -904,6 +873,7 @@ function AnalysisSection({ onReport, junctionName, greenBudget = 120, onBudgetCh
         {mode === "multi_video" && <MultiVideoAnalysis onReport={onReport} junctionName={junctionName} greenBudget={greenBudget} onBudgetChange={onBudgetChange} />}
         {mode === "simulate" && <Simulation onReport={onReport} junctionName={junctionName} greenBudget={greenBudget} onBudgetChange={onBudgetChange} />}
       </div>
+      <ZonePanel apiReady={Boolean(health?.apiAvailable && !health.authRequired)} />
       <div className="how-it-works" id="how-it-works"><span className="how-icon"><CircleHelp size={17} /></span><div><strong>System Architecture & Processing Pipeline</strong><p>OpenCV reads your upload; local YOLOv8 detects cars, motorcycles, buses, and trucks. Each approach is tracked over time with IoU multi-object tracking to estimate queue depth, flow rate, and directional demand. A deterministic rule distributes your configured green-time budget ({greenBudget}s) fairly.</p></div><span className="how-steps">INPUT <ChevronRight size={12} /> DETECT & TRACK <ChevronRight size={12} /> RECOMMEND</span></div>
     </section>
   );
@@ -1090,12 +1060,12 @@ function CycleAdjuster({ report, onUpdateReport }) {
   }, [report?.cycle?.estimated_full_cycle_seconds]);
 
   const applyBudget = (nextBudget) => {
-    const val = Math.max(40, Math.min(600, Number(nextBudget) || 120));
+    const val = Math.max(40, Math.min(600, Math.round(Number(nextBudget) || 120)));
     setBudget(val);
     if (!report) return;
 
     const updated = updateReportBudget(report, val);
-    onUpdateReport(updated);
+    onUpdateReport(updated, val);
 
     if (report.report_id) {
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
@@ -1184,10 +1154,10 @@ function CycleAdjuster({ report, onUpdateReport }) {
 }
 
 function Results({ report, onUpdateReport }) {
+  const [selectedPreviewDir, setSelectedPreviewDir] = useState("North");
   if (!report) return <section className="section-block results-empty" id="results"><div className="empty-chart"><BarChart3 size={21} /></div><div><h3>Signal Plan Output & Phase Allocations</h3><p>Upload approach media or run traffic modeling above to generate an optimized signal timing schedule.</p></div><span className="empty-indicator"><span />AWAITING ANALYSIS</span></section>;
   const y = report.yellow_seconds ?? report.cycle?.yellow_seconds_per_phase ?? 3;
   const fullCycle = report.cycle?.estimated_full_cycle_seconds ?? report.cycle?.total_green_seconds ?? 120;
-  const [selectedPreviewDir, setSelectedPreviewDir] = useState("North");
 
   const data = DIRECTIONS.map((direction) => ({
     direction,
@@ -1314,7 +1284,7 @@ function Results({ report, onUpdateReport }) {
                       </div>
                       <div className="cctv-media-wrap">
                         {fileName ? (
-                          <img
+                          <Media
                             className="cctv-cam-img"
                             src={imageUrl(`/uploads/${fileName}`)}
                             alt={`${dir} approach tracking preview`}
@@ -1326,7 +1296,7 @@ function Results({ report, onUpdateReport }) {
                         )}
                         {videoPath && (
                           <>
-                            <video
+                            <Media as="video"
                               className="cctv-cam-video"
                               src={imageUrl(videoPath)}
                               loop
@@ -1356,14 +1326,14 @@ function Results({ report, onUpdateReport }) {
                 {report.original_url && (
                   <div className="media-preview-block">
                     <span className="media-label">ORIGINAL UPLOAD</span>
-                    {report.source === "video" ? <video src={imageUrl(report.original_url)} controls /> : <img src={imageUrl(report.original_url)} alt="Original junction upload" />}
+                    {report.source === "video" ? <Media as="video" src={imageUrl(report.original_url)} controls /> : <Media src={imageUrl(report.original_url)} alt="Original junction upload" />}
                   </div>
                 )}
 
                 {activeAnnotatedUrl ? (
                   <div className="media-preview-block">
                     <span className="media-label">YOLOV8 DETECTIONS</span>
-                    <img src={imageUrl(activeAnnotatedUrl)} alt="Locally annotated vehicle detections" />
+                    <Media src={imageUrl(activeAnnotatedUrl)} alt="Locally annotated vehicle detections" />
                   </div>
                 ) : (
                   <div className="no-media"><FileImage size={22} /><span>Numerical simulation mode active — no camera feed available.</span></div>
@@ -1392,14 +1362,18 @@ function Results({ report, onUpdateReport }) {
 }
 
 function Safety() {
-  return <section className="safety-section" id="safety"><div className="safety-head"><span><ShieldCheck size={17} /></span><div><div className="eyebrow">SAFETY & LIMITATIONS</div><h2>Built for demonstrations, not deployment.</h2></div></div><div className="safety-grid"><div><AlertTriangle size={16} /><p>This is a prototype and <strong>does not directly control real traffic lights.</strong></p></div><div><CircleHelp size={16} /><p>Detection can be inaccurate in poor weather, darkness, occlusion, or crowded scenes.</p></div><div><ShieldCheck size={16} /><p>Real deployment needs traffic-engineering approval, pedestrian phases, emergency priority, hardware fail-safes, and extensive testing.</p></div><div><Sparkles size={16} /><p><strong>Future upgrade:</strong> track vehicles across video frames and configure road zones in the interface.</p></div></div><div className="safety-footer"><Info size={14} /><span>15–60 seconds per direction · 120-second total green budget · 3-second yellow + 2-second all-red per phase.</span><span>Validate all timings with traffic authorities.</span></div></section>;
+  return <section className="safety-section" id="safety"><div className="safety-head"><span><ShieldCheck size={17} /></span><div><div className="eyebrow">SAFETY & LIMITATIONS</div><h2>Built for demonstrations, not deployment.</h2></div></div><div className="safety-grid"><div><AlertTriangle size={16} /><p>This is a prototype and <strong>does not directly control real traffic lights.</strong></p></div><div><CircleHelp size={16} /><p>Detection can be inaccurate in poor weather, darkness, occlusion, or crowded scenes.</p></div><div><ShieldCheck size={16} /><p>Real deployment needs traffic-engineering approval, pedestrian phases, emergency priority, hardware fail-safes, and extensive testing.</p></div><div><Sparkles size={16} /><p><strong>Future upgrade:</strong> tests with real junction cameras.</p></div></div><div className="safety-footer"><Info size={14} /><span>Each direction gets 10–65% of the green time · 120-second cycle by default · 3-second yellow per phase, no all-red time.</span><span>Validate all timings with traffic authorities.</span></div></section>;
 }
 
 export default function App() {
   const [report, setReport] = useState(null);
   const [junctionName, setJunctionName] = useState("");
+  // Full signal cycle in seconds (green + yellow + all-red), as the API means it by green_budget. Only the user's
+  // settings change it. A report's total_green_seconds is what is left for green, never the next budget (UF-06).
   const [greenBudget, setGreenBudget] = useState(120);
   const [health, setHealth] = useState(null);
+  const [signInError, setSignInError] = useState("");
+  const healthCheckRef = useRef(() => {});
   const [theme, setTheme] = useState("dark");
   const [hasMounted, setHasMounted] = useState(false);
   const [activeNav, setActiveNav] = useState("dashboard");
@@ -1514,6 +1488,7 @@ export default function App() {
             setHealth({
               apiAvailable: true,
               authRequired: !isAuth,
+              signedIn: status.auth_method === "session",
               computerVisionReady: status.computer_vision_ready,
               modelAvailable: status.model_available,
               missingDependencies: Array.isArray(status.missing_dependencies) ? status.missing_dependencies : [],
@@ -1536,14 +1511,29 @@ export default function App() {
           }
         });
     };
-    checkHealth();
+    healthCheckRef.current = checkHealth;
+    const openSession = () => signInFromLink().then(({ error, section }) => {
+      if (!active) return;
+      setSignInError(error);
+      checkHealth();
+      if (section) document.getElementById(section)?.scrollIntoView({ block: "start" });
+    });
+    openSession();
+    // A login link pasted into a page that is already open changes only the part after "#"
+    const onHashChange = () => { if (window.location.hash.startsWith("#login=")) openSession(); };
+    window.addEventListener("hashchange", onHashChange);
     const interval = window.setInterval(checkHealth, 5000);
-    return () => { active = false; window.clearInterval(interval); };
+    return () => { active = false; window.clearInterval(interval); window.removeEventListener("hashchange", onHashChange); };
   }, []);
+  const handleSignOut = () => {
+    signOut()
+      .then(() => { setReport(null); setSignInError(""); })
+      .catch((problem) => setSignInError(`Signing out did not work: ${problem.message}`))
+      .finally(() => healthCheckRef.current());
+  };
   const showReport = (nextReport) => {
     setReport(nextReport);
     setActiveNav("analysis");
-    if (nextReport?.cycle?.total_green_seconds) setGreenBudget(nextReport.cycle.total_green_seconds);
     setTimeout(() => {
       const el = document.getElementById("results");
       if (el) {
@@ -1551,15 +1541,16 @@ export default function App() {
       }
     }, 120);
   };
-  return <div id="top" className="app-shell" data-theme={theme}><Header health={health} theme={theme} onToggleTheme={handleToggleTheme} activeNav={activeNav} onNavClick={setActiveNav} />
+  return <div id="top" className="app-shell" data-theme={theme}><Header health={health} theme={theme} onToggleTheme={handleToggleTheme} activeNav={activeNav} onNavClick={setActiveNav} onSignOut={handleSignOut} />
     {health?.apiAvailable === false && <div className="setup-notice" role="status"><Info size={17} /><div><strong>Backend is not running</strong><p>Open PowerShell in the project folder and run <code>.\start-local.ps1</code>. This starts the API and website.</p></div><button type="button" onClick={() => window.location.reload()} aria-label="Retry backend connection"><RotateCcw size={15} />Retry</button></div>}
-    {health?.authRequired && <div className="setup-notice setup-notice-warning" role="alert"><Info size={17} /><div><strong>Authentication required</strong><p>Check local dev token configuration. Run <code>start.bat</code> to launch with the authenticated local dev proxy, or verify backend authentication.</p></div></div>}
-    {health?.apiAvailable && (!health.computerVisionReady || !health.modelAvailable) && <div className="setup-notice setup-notice-warning" role="status"><Info size={17} /><div><strong>{!health.computerVisionReady ? "Image/video analysis needs setup" : "Local YOLO model is missing"}</strong><p>{!health.computerVisionReady ? `Missing packages: ${health.missingDependencies.join(", ") || "OpenCV and Ultralytics"}. Run .\\backend\\setup.ps1, then restart the backend.` : "Download yolov8n.pt into backend\\, then restart the backend. Simulated counts are ready now."}</p></div></div>}
+    {health?.authRequired && <div className="setup-notice setup-notice-warning" role="alert"><Info size={17} /><div><strong>Please sign in</strong><p>{signInError || "This browser is not signed in, or its session has ended."} Close this tab and start Urban Flow again from its start file; it opens a signed-in page. If Urban Flow is already running, <code>python backend\session_auth.py open</code> does the same.</p></div></div>}
+    {signInError && health?.signedIn && <div className="setup-notice setup-notice-warning" role="alert"><Info size={17} /><div><strong>Something went wrong</strong><p>{signInError}</p></div></div>}
+    {health?.apiAvailable && !health.authRequired && (!health.computerVisionReady || !health.modelAvailable) && <div className="setup-notice setup-notice-warning" role="status"><Info size={17} /><div><strong>{!health.computerVisionReady ? "Image/video analysis needs setup" : "Local YOLO model is missing"}</strong><p>{!health.computerVisionReady ? `Missing packages: ${health.missingDependencies.join(", ") || "OpenCV and Ultralytics"}. Run .\\backend\\setup.ps1, then restart the backend.` : "Download yolov8n.pt into backend\\, then restart the backend. Simulated counts are ready now."}</p></div></div>}
     <main>
       <Dashboard report={report} setJunctionName={setJunctionName} onNavClick={setActiveNav} />
       <VitLive apiReady={Boolean(health?.apiAvailable && !health.authRequired)} />
       <AnalysisSection onReport={showReport} junctionName={junctionName} greenBudget={greenBudget} onBudgetChange={(b) => { setGreenBudget(b); if (report) { setReport(updateReportBudget(report, b)); if (report.report_id) { request(`/api/reports/${report.report_id}/cycle`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ green_budget: b }) }).then(setReport).catch(() => {}); } } }} health={health} />
-      <Results report={report} onUpdateReport={setReport} />
+      <Results report={report} onUpdateReport={(next, budget) => { setReport(next); if (budget) setGreenBudget(budget); }} />
       <Safety />
     </main>
     <footer className="footer" role="contentinfo">
@@ -1578,7 +1569,7 @@ export default function App() {
             <img src={theme === "light" ? "/urban-flow-light.png" : "/urban-flow-dark.png"} alt="UrbanFlow — Adaptive Traffic Signal System" />
           </a>
           <p>
-            Autonomous adaptive traffic signal management system utilizing local computer vision (YOLOv8) to eliminate intersection congestion and ensure fair clearance intervals.
+            Prototype that counts vehicles with local computer vision (YOLOv8) and recommends signal timings. It does not control real traffic lights.
           </p>
         </div>
 
@@ -1645,8 +1636,8 @@ export default function App() {
           <h4>Core Engine</h4>
           <span>• Local YOLOv8 Inference</span>
           <span>• IoU Temporal Multi-Object Tracker</span>
-          <span>• Deterministic Webster Phase Budgeting</span>
-          <span>• Zero-Cloud-Leakage Privacy Policy</span>
+          <span>• Deterministic Proportional Green-Time Split</span>
+          <span>• Photos and Videos Stay on This Computer</span>
         </div>
 
         <div className="footer-col">
@@ -1654,7 +1645,7 @@ export default function App() {
           <span>• Core API: {health?.apiAvailable ? "Online (Local IPC/REST)" : "Initializing / Offline"}</span>
           <span>• Vision: {health?.computerVisionReady ? "OpenCV + YOLOv8 Active" : "Setup Required"}</span>
           <span>• Platform: Desktop Electron & Local Web</span>
-          <span>• Version: 1.0.0 Production Release</span>
+          <span>• Version: 1.0.0 Prototype</span>
         </div>
       </div>
 

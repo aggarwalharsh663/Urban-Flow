@@ -8,14 +8,25 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
+import functools
+import hashlib
 import json
 import logging
 import os
 import re
+import signal
+import sqlite3
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Annotated, Any, Optional
+
+from services.cpu_speed import use_full_cpu_speed
+
+use_full_cpu_speed()  # before the slow imports below
 
 from dotenv import load_dotenv
 from fastapi import (
@@ -23,7 +34,6 @@ from fastapi import (
     FastAPI,
     File,
     Form,
-    Header,
     HTTPException,
     Query,
     Request,
@@ -31,13 +41,26 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
+import sim_requests
+from request_limits import FORM_OVERHEAD, limited_route
+from sim_requests import read_body
 
+from session_auth import (
+    LEGACY_TOKEN_COOKIE,
+    PROOF_HEADER,
+    SESSION_COOKIE,
+    SESSIONS,
+    Session,
+    clear_cookie,
+    set_session_cookie,
+)
 from security_config import (
     ALL_SCOPES,
     ALLOWED_EXTENSIONS,
@@ -45,10 +68,10 @@ from security_config import (
     ALLOWED_VIDEO_EXTENSIONS,
     DATA_DIR,
     GLOBAL_INFERENCE_MANAGER,
+    OperationCancelledError,
     GLOBAL_RATE_LIMITER,
     GLOBAL_STORAGE_MANAGER,
-    INFERENCE_TIMEOUT_SECONDS_IMAGE,
-    INFERENCE_TIMEOUT_SECONDS_VIDEO,
+    InvalidMediaError,
     MAX_IMAGE_HEIGHT,
     MAX_IMAGE_WIDTH,
     MAX_JUNCTION_NAME_LENGTH,
@@ -66,17 +89,21 @@ from security_config import (
     get_allowed_origins,
     get_or_create_api_token,
     get_token_scopes,
-    read_report_atomic,
+    is_real_folder,
+    _report_file_lock,
+    DamagedReportError,
+    open_report,
+    retire_leaked_token,
     sanitize_junction_name,
     save_report_atomic,
     secure_file_permissions,
     validate_image_file,
     validate_video_file,
-    verify_api_token,
     verify_magic_bytes,
+    client_identity,
     verify_media_ticket,
-    verify_token_scope,
 )
+from services.analysis_jobs import AnalysisError, AnalysisJob, AnalysisJobRunner
 from services.detection import (
     ModelUnavailableError,
     analyse_image,
@@ -84,8 +111,12 @@ from services.detection import (
     get_detection_status,
     warmup_model,
 )
+from services.error_log import configure_error_log
+from services.media_metadata import remove_private_metadata
 from services.video_tracker import (
     analyse_multi_directional_videos,
+    load_camera_geometry,
+    save_approach_zone,
 )
 from services.planning import (
     DEFAULT_ALL_RED_SECONDS,
@@ -103,17 +134,91 @@ secure_file_permissions(env_path)
 UPLOAD_DIR = DATA_DIR / "uploads"
 REPORT_DIR = DATA_DIR / "reports"
 LOGGER = logging.getLogger("urban_flow.backend")
+# After load_dotenv, so that backend/.env can set the limits
+JOBS = AnalysisJobRunner()
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_DIR.mkdir(parents=True, exist_ok=True)
+if is_real_folder(UPLOAD_DIR):
+    secure_file_permissions(UPLOAD_DIR)  # new uploads and pictures inherit it: only for the current user
+
+CLEANUP_SECONDS = 30 * 60
+CORRIDOR_SECONDS = 2.0  # as often as the corridor page asks
+SHUTDOWN_SECONDS = 10  # for stopped analyses to delete their files
+
+
+def _clean_up() -> None:
+    cleanup_storage(UPLOAD_DIR, REPORT_DIR)
+    GLOBAL_RATE_LIMITER.cleanup()
+
+
+async def _regular_cleanup() -> None:
+    """At the start, which also removes what an interrupted run has left, and then every half hour (UF-11)."""
+    while True:
+        try:
+            await run_in_threadpool(_clean_up)
+        except Exception:  # must never end the server or this loop
+            LOGGER.exception("The regular cleanup failed")
+        await asyncio.sleep(CLEANUP_SECONDS)
+
+
+async def _keep_corridor_going() -> None:
+    """Moves the corridor forward while the server runs, so that a GET request only has to read it (FM-3)."""
+    while True:
+        try:
+            await run_in_threadpool(_update_corridor)
+        except Exception:  # must never end the server or this loop
+            LOGGER.exception("The corridor could not be updated")
+        await asyncio.sleep(CORRIDOR_SECONDS)
+
+
+@contextmanager
+def _stop_jobs_on_signal():
+    """
+    Stop the analyses as soon as the server is told to end. The server itself first waits for all open requests, and a
+    request lasts as long as its analysis (UF-13).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield  # only the main thread gets signals
+        return
+    loop, before = asyncio.get_running_loop(), {}
+
+    def stop(number, frame):
+        loop.call_soon_threadsafe(JOBS.cancel_all)  # not here: the interrupted code may hold a lock
+        before[number](number, frame)
+
+    for number in {signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", signal.SIGTERM)}:
+        if callable(signal.getsignal(number)):
+            before[number] = signal.signal(number, stop)
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_error_log()
+    # Settle the master token before the first request; a possibly disclosed one is replaced here.
+    get_or_create_api_token()
     warmup_model(async_mode=True)
-    yield
+    cleaner = asyncio.create_task(_regular_cleanup())
+    corridor = asyncio.create_task(_keep_corridor_going())
+    try:
+        with _stop_jobs_on_signal():
+            yield
+    finally:
+        cleaner.cancel()
+        corridor.cancel()
+        JOBS.cancel_all()
+        await JOBS.wait_until_idle(SHUTDOWN_SECONDS)
+        JOBS.open()  # for the next server in the same process
 
 
-from services.vit_controller import control_network
+from services.camera_health import CAMERA_MONITOR, assess_frame
+from services.vit_camera import MAX_CAMERA_PICTURE_BYTES, CameraZoneInput, PictureError, count_in_zone, parse_zone, read_picture
+from services.vit_controller import VitControlInput, control_network
 
 app = FastAPI(
     title="Adaptive Traffic Signal System",
@@ -152,6 +257,16 @@ async def http_exception_handler(request: Request, exc: HTTPException | Starlett
     )
 
 
+@app.exception_handler(DamagedReportError)
+async def damaged_report_handler(request: Request, exc: DamagedReportError):
+    return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(exc)})
+
+
+@app.exception_handler(AnalysisError)
+async def analysis_error_handler(request: Request, exc: AnalysisError):
+    return JSONResponse(status_code=exc.status_code, content=exc.body(), headers=exc.headers)
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     LOGGER.exception("Unhandled server exception on %s %s: %s", request.method, request.url.path, exc)
@@ -170,6 +285,7 @@ app.add_middleware(
     allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    # Never add X-UF-Session: pages of other origins must not be able to send it (UF-10)
     allow_headers=["Content-Type", "Authorization", "X-API-Token", "X-Request-ID"],
 )
 
@@ -200,12 +316,20 @@ def _compute_index_script_hashes() -> str:
 _INDEX_SCRIPT_CSP_HASHES = _compute_index_script_hashes()
 
 
-# VIT campus simulation, embedded in the app as a same-origin frame at /vit-sim/
+# VIT campus simulation, embedded in the app as a sandboxed frame at /vit-sim/
 VIT_SIM_DIR = Path(__file__).resolve().parent.parent / "vit_sim"
 
 
+# No page needs plugins, another base address or forms that leave the page. default-src does not cover the last two.
+_CSP_NEVER = "object-src 'none'; base-uri 'none'; form-action 'none'"
+
+
 def _build_vit_sim_csp() -> str:
-    """Allow exactly the simulation's own inline scripts plus the CDNs it already uses."""
+    """
+    Allow exactly what the simulation loads (FM-1, VM-3). Its libraries and fonts are in vit_sim/vendor, so no
+    script, style or font comes from the internet. Only map pictures do, and pictures cannot run anything.
+    The sandbox gives the page an origin of its own: it cannot reach the app around it or its session.
+    """
     import base64 as _b64
     import hashlib as _hl
 
@@ -216,11 +340,13 @@ def _build_vit_sim_csp() -> str:
             hashes += f" 'sha256-{_b64.b64encode(_hl.sha256(body.encode('utf-8')).digest()).decode()}'"
     return (
         "default-src 'self'; "
-        f"script-src 'self'{hashes} https://unpkg.com https://cdn.jsdelivr.net; "
-        "style-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com; "
-        "font-src 'self' data: https://fonts.gstatic.com; "
-        "img-src 'self' data: blob: https://*.google.com https://server.arcgisonline.com https://tile.openstreetmap.org https://unpkg.com; "
-        "media-src 'self' blob:; connect-src 'self' blob: data:; frame-ancestors 'self'"
+        f"script-src 'self'{hashes}; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; "
+        "img-src 'self' data: blob: https://mt1.google.com/vt/ https://tile.openstreetmap.org "
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/; "
+        f"media-src 'self' blob:; connect-src 'self' blob: data:; frame-src 'none'; {_CSP_NEVER}; frame-ancestors 'self'; "
+        "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox"
     )
 
 
@@ -231,29 +357,38 @@ _VIT_SIM_CSP = _build_vit_sim_csp()
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
     # Host header validation for local server protection (R5 Part B)
-    host_header = request.headers.get("host")
-    if host_header:
-        norm_host = host_header.strip().lower()
-        if norm_host not in get_allowed_hosts():
-            LOGGER.warning("Rejected request with unauthorized Host header: %s", host_header)
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"detail": "Bad Request: Invalid Host header."},
-            )
+    refused = None  # an answer that is given at once. It gets the same security headers as every other (UF-25)
+    host_header = request.headers.get("host", "")
+    if host_header.strip().lower() not in get_allowed_hosts():
+        LOGGER.warning("Rejected request with unauthorized Host header: %.200r", host_header)
+        refused = JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": "Bad Request: Invalid Host header."},
+        )
 
-    # Origin verification for state-changing requests if Origin header is present
-    if request.method in {"POST", "PUT", "DELETE"}:
-        origin = request.headers.get("origin")
-        if origin:
-            allowed = get_allowed_origins()
-            if origin not in allowed:
-                LOGGER.warning("Rejected request with unauthorized origin: %s", origin)
-                return JSONResponse(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    content={"detail": "Forbidden: Request origin is not authorized."},
-                )
+    # Applies to every address and method, so a new endpoint cannot forget it (UF-10)
+    elif _is_forged(request):
+        LOGGER.warning("Rejected %s %s: not sent by one of the app's own pages (origin %.200r)",
+                       request.method, request.url.path, request.headers.get("origin"))
+        refused = JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Forbidden: Request origin is not authorized."},
+        )
 
-    response = await call_next(request)
+    request.state.auth = None
+    response = refused if refused is not None else await call_next(request)
+
+    if request.url.path.startswith("/api/"):
+        # Replace the session id from time to time. A handler that already changed the cookie has priority.
+        auth = request.state.auth
+        if auth and auth.session and auth.session.needs_rotation and "set-cookie" not in response.headers:
+            new_id = SESSIONS.rotate(auth.session)
+            if new_id:
+                set_session_cookie(response, new_id, auth.session.expires_at)
+    if refused is None and LEGACY_TOKEN_COOKIE in request.cookies:
+        # A browser that still holds the current master token proves that the token has leaked
+        retire_leaked_token(request.cookies[LEGACY_TOKEN_COOKIE])
+        clear_cookie(response, LEGACY_TOKEN_COOKIE)
 
     # Inject security headers
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -270,6 +405,14 @@ async def security_middleware(request: Request, call_next):
     if is_vit_sim:
         response.headers["Cache-Control"] = "no-cache"
         response.headers["Content-Security-Policy"] = _VIT_SIM_CSP
+        # The sandboxed page counts as a foreign page for its own pictures and data. These files are public.
+        response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+        if request.headers.get("origin") == "null":
+            response.headers["Access-Control-Allow-Origin"] = "null"
+            if "access-control-allow-credentials" in response.headers:
+                del response.headers["access-control-allow-credentials"]
+        if "vary" not in response.headers:
+            response.headers["Vary"] = "Origin"
     if "Content-Security-Policy" not in response.headers:
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
@@ -278,66 +421,114 @@ async def security_middleware(request: Request, call_next):
             f"script-src 'self'{_INDEX_SCRIPT_CSP_HASHES}; "
             "style-src 'self' 'unsafe-inline'; "
             "font-src 'self' data:; "
-            "frame-src 'self' http://127.0.0.1:8765 http://localhost:8765; "
-            "connect-src 'self'"
+            "frame-src 'self' http://127.0.0.1:8765; "
+            f"connect-src 'self'; {_CSP_NEVER}; frame-ancestors 'none'"
         )
     return response
 
 
 # 3. Authentication & Scoped Authorization Dependencies (R1 & R2)
-async def require_auth(
-    request: Request,
-    x_api_token: Annotated[Optional[str], Header()] = None,
-    authorization: Annotated[Optional[str], Header()] = None,
-) -> str:
+@dataclass(frozen=True)
+class AuthContext:
+    """Who is calling and what they may do. Never contains the presented secret."""
+    method: str  # "token" (scripts, tools) or "session" (signed-in browser)
+    scopes: frozenset[str]
+    session: Optional[Session] = None
+
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _is_own_page(request: Request) -> bool:
     """
-    Enforces per-install token authentication.
-    Accepts credentials strictly via protected request headers:
-      1. X-API-Token header
-      2. Authorization: Bearer <token>
-    Query-string token authentication is completely removed from API endpoints (R2).
+    SameSite cookies are also sent by pages on other ports of this computer. Requests that change something
+    with a session must therefore come from one of the app's own pages. Browsers always send this information;
+    if both headers are missing, the answer is no.
     """
-    candidate = x_api_token
+    origins, site = request.headers.getlist("origin"), request.headers.get("sec-fetch-site")
+    if site is not None and site != "same-origin":
+        return False
+    return all(origin in get_allowed_origins() for origin in origins) if origins else site == "same-origin"
+
+
+def _is_forged(request: Request) -> bool:
+    """
+    CSRF, first part (UF-10): where does a changing request come from? This never proves who is calling. The second
+    part is the secret of the session in the X-UF-Session header, which authenticate() checks: it is random, belongs
+    to one sign-in, and other origins can neither read it nor send that header (see allow_headers above).
+    """
+    if request.method in SAFE_METHODS:
+        return False
+    if any(origin not in get_allowed_origins() for origin in request.headers.getlist("origin")):
+        return True
+    # A browser adds cookies by itself, but never a token header. Only cookies can be abused by another page.
+    by_token = request.headers.get("x-api-token") or request.headers.get("authorization")
+    return SESSION_COOKIE in request.cookies and not by_token and not _is_own_page(request)
+
+
+def authenticate(request: Request) -> Optional[AuthContext]:
+    """
+    Identify the caller. Accepted credentials:
+      1. X-API-Token header, or Authorization: Bearer <token>  (master or scoped token)
+      2. the session cookie of a signed-in browser together with its X-UF-Session header
+    A wrong token header is final; it never falls back to the cookie. Tokens in cookies or in the
+    query string are not accepted.
+    """
+    candidate = request.headers.get("x-api-token")
+    authorization = request.headers.get("authorization")
     if not candidate and authorization:
         parts = authorization.strip().split()
         if len(parts) == 2 and parts[0].lower() == "bearer":
             candidate = parts[1]
-    if not candidate and request.cookies.get("urban_flow_token"):
-        candidate = request.cookies.get("urban_flow_token")
+    if candidate or authorization:
+        scopes = get_token_scopes(candidate)
+        context = AuthContext("token", frozenset(scopes)) if scopes else None
+    else:
+        session = SESSIONS.get(request.cookies.get(SESSION_COOKIE), request.headers.get(PROOF_HEADER))
+        context = AuthContext("session", session.scopes, session) if session else None
+    request.state.auth = context
+    return context
 
-    if not candidate or not verify_api_token(candidate):
-        LOGGER.warning("Authentication failure for %s %s from %s", request.method, request.url.path, request.client.host if request.client else "unknown")
+
+def require_auth(request: Request) -> AuthContext:
+    """Rejects callers without a valid token or session."""
+    context = authenticate(request)
+    if context is None:
+        # Counted here, before the endpoint runs. Only failures count: another program of the same computer or
+        # office must not be able to lock out a signed-in user by sending wrong tokens.
+        enforce_rate_limit(request, category="auth_failure")
+        LOGGER.warning("Authentication failure for %s %s from %s", request.method, request.url.path, client_of(request))
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Unauthorized: Invalid or missing API token.",
+            detail="Unauthorized: Sign in again, or send a valid API token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return candidate
+    return context
 
 
 def require_scope(required_scope: str):
     """
     Enforces scoped authorization (R1).
-    Validates that the presented token holds the required permission scope.
+    Validates that the presented token or session holds the required permission scope.
     """
-    async def _check_scope(
-        request: Request,
-        token: Annotated[str, Depends(require_auth)],
-    ) -> str:
-        scopes = get_token_scopes(token)
-        if required_scope not in scopes:
-            LOGGER.warning("Token lacks required scope '%s' on %s", required_scope, request.url.path)
+    def _check_scope(request: Request, auth: Annotated[AuthContext, Depends(require_auth)]) -> AuthContext:
+        if required_scope not in auth.scopes:
+            LOGGER.warning("Caller lacks required scope '%s' on %s", required_scope, request.url.path)
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Forbidden: Token lacks required scope '{required_scope}'.",
             )
-        return token
+        return auth
     return _check_scope
 
 
 # 4. Rate Limiting Helper (Finding 5)
+def client_of(request: Request) -> str:
+    return client_identity(request.client.host if request.client else None, request.headers.getlist("x-forwarded-for"))
+
+
 def enforce_rate_limit(request: Request, category: str = "general") -> None:
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = client_of(request)
     max_reqs, window_sec = RATE_LIMIT_DEFAULTS.get(category, RATE_LIMIT_DEFAULTS["general"])
     allowed, retry_after = GLOBAL_RATE_LIMITER.is_allowed(f"{client_ip}:{category}", max_reqs, window_sec)
     if not allowed:
@@ -400,83 +591,86 @@ def _validate_counts(counts: dict[str, int]) -> dict[str, int]:
 
 
 # 6. Secure Upload Handling with Streaming, Magic Bytes & Size Limits (Findings 4, 7, 12)
-async def _store_upload(file: UploadFile, allowed_suffixes: set[str]) -> tuple[Path, str]:
+def _check_suffix(file: UploadFile, allowed_suffixes: set[str], label: str = "") -> str:
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in allowed_suffixes or suffix not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported file type. Use: {', '.join(sorted(allowed_suffixes))}.",
+            detail=f"{label}Unsupported file type. Use: {', '.join(sorted(allowed_suffixes))}.",
         )
+    return suffix
 
-    # Generate unpredictable UUID filename
-    filename = f"{uuid.uuid4().hex}{suffix}"
-    destination = UPLOAD_DIR / filename
-    temp_destination = UPLOAD_DIR / f".tmp_{filename}"
 
-    # Reserve initial capacity under 500 MB storage budget (R4)
-    reserved, res_id = GLOBAL_STORAGE_MANAGER.reserve(min(MAX_UPLOAD_SIZE_BYTES, 10 * 1024 * 1024))
+async def _store_upload(
+    job: AnalysisJob,
+    file: UploadFile,
+    allowed_suffixes: set[str],
+    max_bytes: int = MAX_UPLOAD_SIZE_BYTES,
+    label: str = "",
+) -> tuple[Path, str]:
+    """Check an upload and save it. Returns the file and the SHA-256 of its content.
+    The job owns the file and deletes it if the request fails."""
+    suffix = _check_suffix(file, allowed_suffixes, label)
+    too_large = HTTPException(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        detail=f"{label}Upload exceeds the {max_bytes // (1024 * 1024)} MB limit.",
+    )
+    if (file.size or 0) > max_bytes:
+        raise too_large
+
+    # Reserve capacity under the 500 MB storage budget (R4)
+    reserved, res_id = GLOBAL_STORAGE_MANAGER.reserve(max(file.size or 0, 10 * 1024 * 1024))
     if not reserved:
         raise HTTPException(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
             detail="Storage quota exceeded (500 MB limit reached). Automatic cleanup was unable to free enough space.",
         )
 
+    # Unpredictable name, independent of the name the user gave
+    filename = f"{uuid.uuid4().hex}{suffix}"
+    destination = job.own(UPLOAD_DIR / filename)
+    temp_destination = job.own(UPLOAD_DIR / f".tmp_{filename}")
     size = 0
-    header_bytes = bytearray()
+    digest = hashlib.sha256()
+    header_bytes = b""
     base_usage = GLOBAL_STORAGE_MANAGER.calculate_usage()
     try:
-        GLOBAL_STORAGE_MANAGER.mark_active(temp_destination)
-        with temp_destination.open("wb") as output:
+        with temp_destination.open("xb") as output:  # x: never write into a file or link that is already there
             while chunk := await file.read(64 * 1024):  # 64 KB chunks
                 size += len(chunk)
-                if size > MAX_UPLOAD_SIZE_BYTES:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                        detail="Upload exceeds the 100 MB limit.",
-                    )
+                if size > max_bytes:
+                    raise too_large
                 if base_usage + size > MAX_STORAGE_BYTES:
                     raise HTTPException(
                         status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
                         detail="Storage quota exceeded (500 MB limit reached).",
                     )
-                if len(header_bytes) < 32:
-                    header_bytes.extend(chunk[: 32 - len(header_bytes)])
+                header_bytes = header_bytes or chunk[:32]
+                digest.update(chunk)
                 output.write(chunk)
 
         if size == 0:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The uploaded file is empty.")
-
-        # Magic bytes verification
-        if not verify_magic_bytes(bytes(header_bytes), suffix):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=f"{label}The uploaded file is empty."
+            )
+        if not verify_magic_bytes(header_bytes, suffix):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"File content does not match expected format for {suffix}. Upload rejected.",
+                detail=f"{label}File content does not match expected format for {suffix}. Upload rejected.",
             )
 
-        # Deep verification & dimension / duration bounding
-        if suffix in ALLOWED_IMAGE_EXTENSIONS:
-            try:
-                validate_image_file(temp_destination)
-            except ValueError as e:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-        elif suffix in ALLOWED_VIDEO_EXTENSIONS:
-            try:
-                validate_video_file(temp_destination)
-            except ValueError as e:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-
-        # Atomically commit the validated upload file
+        # Deep verification decodes the file, so it runs in the worker and not in the server loop
+        try:
+            await job.run(validate_image_file if suffix in ALLOWED_IMAGE_EXTENSIONS else validate_video_file, temp_destination)
+            await job.run(remove_private_metadata, temp_destination, suffix)  # place, time and device (UF-20)
+        except InvalidMediaError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{label}{exc}") from exc
         os.replace(temp_destination, destination)
-    except Exception:
-        temp_destination.unlink(missing_ok=True)
-        destination.unlink(missing_ok=True)
-        raise
+        GLOBAL_STORAGE_MANAGER.hold(destination)
     finally:
-        GLOBAL_STORAGE_MANAGER.unmark_active(temp_destination)
         GLOBAL_STORAGE_MANAGER.release(res_id)
         await file.close()
-
-    return destination, filename
+    return destination, digest.hexdigest()
 
 
 def is_path_contained(base_dir: Path, target: Path) -> bool:
@@ -493,19 +687,43 @@ def is_path_contained(base_dir: Path, target: Path) -> bool:
         return False
 
 
+# Limits for all request bodies (UF-11). An upload address must be listed here, all others take small JSON messages.
+# Small pictures of junction cameras. They are checked in memory and need no place among the analysis jobs.
+CAMERA_UPLOADS = {"/api/vit/camera-check": "camera_check", "/api/vit/camera-count": "camera_count"}
+
+
+def _admit_upload(request: Request, size: int):
+    """Everything that can refuse an upload without its content. Runs before the upload is received."""
+    require_scope(SCOPE_INFERENCE_WRITE)(request, require_auth(request))
+    camera = CAMERA_UPLOADS.get(request.url.path)
+    enforce_rate_limit(request, category=camera or "inference")
+    if camera:
+        return nullcontext()
+    return JOBS.admit(size)
+
+
+UPLOAD_LIMITS = {
+    **dict.fromkeys(CAMERA_UPLOADS, lambda: MAX_CAMERA_PICTURE_BYTES + FORM_OVERHEAD),
+    "/api/analyse-image": lambda: MAX_UPLOAD_SIZE_BYTES + FORM_OVERHEAD,
+    "/api/analyse-video": lambda: MAX_UPLOAD_SIZE_BYTES + FORM_OVERHEAD,
+    # Four videos together must also fit into the storage of the app
+    "/api/analyse-multi-video": lambda: min(4 * MAX_VIDEO_UPLOAD_SIZE_BYTES, MAX_STORAGE_BYTES) + FORM_OVERHEAD,
+}
+app.router.route_class = limited_route(UPLOAD_LIMITS, _admit_upload)
+
+
 # 7. Secure Upload Serving Endpoint (R3, R2: Protected Media Serving)
+@app.get("/api/uploads/{filename}")  # for signed-in browsers: their session cookie is only sent to /api (FM-2)
 @app.get("/uploads/{filename}")
 async def serve_upload(
     filename: str,
     request: Request,
-    x_api_token: Annotated[Optional[str], Header()] = None,
-    authorization: Annotated[Optional[str], Header()] = None,
     ticket: Annotated[Optional[str], Query()] = None,
 ):
     """
     Secure static upload file server (R3).
     Requires either:
-      1. Header authentication (X-API-Token or Bearer token) with read scope, or
+      1. A token header or a signed-in session with read scope, or
       2. Short-lived HMAC media ticket via query parameter for safe web <img> rendering (R2).
     """
     enforce_rate_limit(request, category="general")
@@ -515,18 +733,12 @@ async def serve_upload(
     if not match:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
 
-    token = x_api_token
-    if not token and authorization:
-        parts = authorization.strip().split()
-        if len(parts) == 2 and parts[0].lower() == "bearer":
-            token = parts[1]
-    if not token:
-        token = request.cookies.get("urban_flow_token")
-
-    has_auth = bool(token and verify_token_scope(token, SCOPE_READ))
+    auth = authenticate(request)
+    has_auth = bool(auth and SCOPE_READ in auth.scopes)
     has_ticket = bool(ticket and verify_media_ticket(filename, ticket))
 
     if not has_auth and not has_ticket:
+        enforce_rate_limit(request, category="auth_failure")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Unauthorized: Access to media requires valid authentication or a media ticket.",
@@ -558,18 +770,15 @@ async def serve_upload(
     response.headers["Content-Disposition"] = f'inline; filename="{resolved_file_path.name}"'
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
-    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    # Private media: a shared or kept copy would stay readable after signing out
+    response.headers["Cache-Control"] = "private, no-store"
     return response
 
 
 # 8. API Endpoints
 
 @app.get("/api/health")
-def health(
-    request: Request,
-    x_api_token: Annotated[Optional[str], Header()] = None,
-    authorization: Annotated[Optional[str], Header()] = None,
-) -> dict:
+def health(request: Request) -> dict:
     """
     Health check endpoint (R3 & R4).
     Unauthenticated probes receive minimal status without disclosing internals.
@@ -577,15 +786,8 @@ def health(
     """
     enforce_rate_limit(request, category="general")
     warmup_model(async_mode=True)
-    token = x_api_token
-    if not token and authorization:
-        parts = authorization.strip().split()
-        if len(parts) == 2 and parts[0].lower() == "bearer":
-            token = parts[1]
-    if not token and request.cookies.get("urban_flow_token"):
-        token = request.cookies.get("urban_flow_token")
-
-    if not token or not verify_api_token(token):
+    auth = authenticate(request)
+    if auth is None:
         return {
             "app": "urban_flow",
             "author": "Urban Flow",
@@ -607,7 +809,77 @@ def health(
         "model_name": det.get("model_name"),
         "privacy_mode": "local_default",
         "storage": GLOBAL_STORAGE_MANAGER.get_status(),
+        "analysis_jobs": JOBS.status(),
+        "auth_method": auth.method,
     }
+
+
+class SessionLoginInput(BaseModel):
+    """The one-time code made by a launcher. The master token itself is never accepted from a page."""
+    code: str = Field(min_length=1, max_length=256)
+
+
+def _session_info(session: Optional[Session]) -> dict:
+    if session is None:
+        return {"authenticated": False}
+    return {"authenticated": True, "scopes": sorted(session.scopes), "expires_at": int(session.expires_at)}
+
+
+@app.get("/api/session")
+def session_status(request: Request) -> dict:
+    """Tells the page whether this browser is signed in. Never creates a session."""
+    enforce_rate_limit(request, category="session")
+    auth = authenticate(request)
+    return _session_info(auth.session if auth else None)
+
+
+@app.post("/api/session/login")
+def session_login(payload: SessionLoginInput, request: Request, response: Response) -> dict:
+    """The only place where a browser session starts. It needs proof of access to the master token."""
+    enforce_rate_limit(request, category="session_login")
+    if not _is_own_page(request):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Request origin is not authorized.")
+    try:
+        created = SESSIONS.create(launch_code=payload.code)
+        if created:
+            # A new sign-in always gets a new id and ends the one this browser had before.
+            previous = SESSIONS.find(request.cookies.get(SESSION_COOKIE))
+            if previous:
+                SESSIONS.revoke(previous)
+    except sqlite3.Error as exc:
+        LOGGER.error("Session storage is unavailable: %s", exc)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Signing in is not possible right now.")
+    session = SESSIONS.get(*created) if created else None
+    if session is None:
+        LOGGER.warning("Rejected sign-in from %s", client_of(request))
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This sign-in link has expired or was already used. Start Urban Flow again.",
+        )
+    session_id, proof = created
+    set_session_cookie(response, session_id, session.expires_at)
+    return {**_session_info(session), "proof": proof}
+
+
+@app.post("/api/session/logout")
+def session_logout(request: Request, response: Response, auth: Annotated[AuthContext, Depends(require_auth)]) -> dict:
+    """End this browser's session on the server, not only in the browser."""
+    enforce_rate_limit(request, category="session")
+    if auth.session:
+        SESSIONS.revoke(auth.session)
+    clear_cookie(response, SESSION_COOKIE)
+    return {"authenticated": False}
+
+
+@app.post("/api/session/revoke-all")
+def session_revoke_all(request: Request, response: Response, auth: Annotated[AuthContext, Depends(require_auth)]) -> dict:
+    """Sign out every browser, including this one."""
+    enforce_rate_limit(request, category="session")
+    if auth.session is None and SCOPE_ADMIN not in auth.scopes:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Token lacks required scope 'admin'.")
+    revoked = SESSIONS.revoke_all()
+    clear_cookie(response, SESSION_COOKIE)
+    return {"authenticated": False, "revoked": revoked}
 
 
 @app.get("/api/copyright")
@@ -628,7 +900,7 @@ def get_copyright_info(request: Request = None) -> dict:
 def calculate_plan(
     payload: CountsInput,
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_REPORTS_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_REPORTS_WRITE))],
 ) -> dict:
     enforce_rate_limit(request, category="simulate")
     counts = _validate_counts(payload.counts)
@@ -646,7 +918,7 @@ def calculate_plan(
 def simulate(
     payload: CountsInput,
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_REPORTS_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_REPORTS_WRITE))],
 ) -> dict:
     enforce_rate_limit(request, category="simulate")
     counts = _validate_counts(payload.counts)
@@ -661,6 +933,19 @@ def simulate(
     return save_report_atomic(report, REPORT_DIR, source_channel="api")
 
 
+def _check_signal_settings(green_budget: int, yellow_seconds: int, all_red_seconds: int) -> None:
+    """Refuse impossible timings before the analysis, not after minutes of work."""
+    try:
+        create_signal_plan(
+            dict.fromkeys(DIRECTIONS, 0),
+            green_budget=green_budget,
+            yellow_seconds=yellow_seconds,
+            all_red_seconds=all_red_seconds,
+        )
+    except ValueError as exc:  # with these fixed counts, only the text about the cycle budget is possible
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
 async def _analyse(
     request: Request,
     file: UploadFile,
@@ -671,64 +956,17 @@ async def _analyse(
     yellow_seconds: int = DEFAULT_YELLOW_SECONDS,
     all_red_seconds: int = DEFAULT_ALL_RED_SECONDS,
 ) -> dict:
-    enforce_rate_limit(request, category="inference")
+    _check_suffix(file, expected_suffixes)
+    _check_signal_settings(green_budget, yellow_seconds, all_red_seconds)
 
-    # Concurrency control (Finding 5)
-    acquired = GLOBAL_INFERENCE_MANAGER.acquire(timeout=2.0)
-    if not acquired:
-        LOGGER.warning("Inference capacity exhausted; rejected request.")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Inference capacity exhausted. Please retry in a few moments.",
-        )
-
-    path: Optional[Path] = None
-    try:
-        # Trigger storage cleanup routine safely (Finding 5)
+    async with JOBS.job(request, "video" if video else "image") as job:
         cleanup_storage(UPLOAD_DIR, REPORT_DIR)
-
-        path, filename = await _store_upload(file, expected_suffixes)
-        result = None
-
+        path, digest = await _store_upload(job, file, expected_suffixes)
+        job.claim(f"{job.kind}:{digest}")
         # Local YOLO analysis (all processing stays on this device)
-        if result is None:
-            timeout_sec = INFERENCE_TIMEOUT_SECONDS_VIDEO if video else INFERENCE_TIMEOUT_SECONDS_IMAGE
-            try:
-                fn = analyse_video if video else analyse_image
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(fn, path, UPLOAD_DIR),
-                    timeout=timeout_sec,
-                )
-                result["analysis_provider"] = "local-yolo"
-            except asyncio.TimeoutError:
-                if path:
-                    path.unlink(missing_ok=True)
-                LOGGER.error("Inference timed out after %ds", timeout_sec)
-                raise HTTPException(
-                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                    detail=f"Inference timed out after {timeout_sec} seconds.",
-                )
-            except ModelUnavailableError as error:
-                if path:
-                    path.unlink(missing_ok=True)
-                LOGGER.error("YOLO model unavailable: %s", error)
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Local YOLO model is unavailable. Check model files.",
-                ) from error
-            except ValueError as error:
-                if path:
-                    path.unlink(missing_ok=True)
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
-            except Exception as error:
-                if path:
-                    path.unlink(missing_ok=True)
-                LOGGER.exception("Local inference processing error: %s", error)
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Analysis failed due to an internal error. Please check server logs.",
-                ) from error
-
+        result = await job.run(
+            analyse_video if video else analyse_image, path, UPLOAD_DIR, cancellation_check=job.cancelled
+        )
         clean_jname = sanitize_junction_name(
             junction_name or Path(file.filename or "Uploaded junction").stem.replace("_", " ").title()
         )
@@ -736,25 +974,23 @@ async def _analyse(
             result["counts"],
             junction_name=clean_jname,
             source="video" if video else "image",
-            original_url=f"/uploads/{filename}",
+            original_url=f"/uploads/{path.name}",
             annotated_url=f"/uploads/{result['annotated_filename']}",
             detection_count=result["total_count"],
             detections=result["detections"],
             analysis_note=result.get("analysis_note"),
-            analysis_provider=result.get("analysis_provider"),
+            analysis_provider="local-yolo",
             green_budget=green_budget,
             yellow_seconds=yellow_seconds,
             all_red_seconds=all_red_seconds,
         )
         return save_report_atomic(report, REPORT_DIR, source_channel="api")
-    finally:
-        GLOBAL_INFERENCE_MANAGER.release()
 
 
 @app.post("/api/analyse-image")
 async def analyse_image_endpoint(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
     file: Annotated[UploadFile, File(...)],
     junction_name: Annotated[str | None, Form()] = None,
     green_budget: Annotated[int, Form()] = DEFAULT_GREEN_BUDGET,
@@ -776,7 +1012,7 @@ async def analyse_image_endpoint(
 @app.post("/api/analyse-video")
 async def analyse_video_endpoint(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
     file: Annotated[UploadFile, File(...)],
     junction_name: Annotated[str | None, Form()] = None,
     green_budget: Annotated[int, Form()] = DEFAULT_GREEN_BUDGET,
@@ -798,7 +1034,7 @@ async def analyse_video_endpoint(
 @app.post("/api/analyse-multi-video")
 async def analyse_multi_video_endpoint(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
     north_file: Annotated[Optional[UploadFile], File()] = None,
     south_file: Annotated[Optional[UploadFile], File()] = None,
     east_file: Annotated[Optional[UploadFile], File()] = None,
@@ -809,7 +1045,6 @@ async def analyse_multi_video_endpoint(
     all_red_seconds: Annotated[int, Form()] = DEFAULT_ALL_RED_SECONDS,
     sample_fps: Annotated[float, Form()] = 2.0,
 ) -> dict:
-    enforce_rate_limit(request, category="inference")
     file_map = {
         "North": north_file,
         "South": south_file,
@@ -823,96 +1058,29 @@ async def analyse_multi_video_endpoint(
             detail="At least one directional video must be uploaded.",
         )
 
-    # Validate all video extensions upfront before any quota reservation or cleanup
+    # Check everything that needs no processing before a slot is taken
     for d, upload_file in provided_files.items():
-        suffix = Path(upload_file.filename or "").suffix.lower()
-        if suffix not in ALLOWED_VIDEO_EXTENSIONS or suffix not in ALLOWED_EXTENSIONS:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported video type '{suffix}' for {d}. Allowed: {', '.join(sorted(ALLOWED_VIDEO_EXTENSIONS))}",
+        _check_suffix(upload_file, ALLOWED_VIDEO_EXTENSIONS, label=f"{d}: ")
+    _check_signal_settings(green_budget, yellow_seconds, all_red_seconds)
+
+    async with JOBS.job(request, "multi_video") as job:
+        cleanup_storage(UPLOAD_DIR, REPORT_DIR)
+        stored = {
+            d: await _store_upload(
+                job, upload_file, ALLOWED_VIDEO_EXTENSIONS, max_bytes=MAX_VIDEO_UPLOAD_SIZE_BYTES, label=f"{d}: "
             )
-
-    saved_paths: dict[str, Path] = {}
-    temp_files: list[Path] = []
-    total_size = 0
-    reservation_id = None
-
-    # Pre-reserve safe initial capacity (10 MB per video)
-    init_reserve_bytes = min(MAX_STORAGE_BYTES, 10 * 1024 * 1024 * len(provided_files))
-    init_reserved, reservation_id = GLOBAL_STORAGE_MANAGER.reserve(init_reserve_bytes)
-    if not init_reserved:
-        raise HTTPException(
-            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
-            detail="Storage quota exceeded (500 MB limit reached). Automatic cleanup was unable to free enough space.",
-        )
-
-    # Measure base usage after reservation cleanup has freed storage space
-    base_usage = GLOBAL_STORAGE_MANAGER.calculate_usage()
-
-    try:
-        for d, upload_file in provided_files.items():
-            suffix = Path(upload_file.filename or "").suffix.lower()
-
-            dest_filename = f"{uuid.uuid4().hex}{suffix}"
-            dest_path = UPLOAD_DIR / dest_filename
-            temp_path = UPLOAD_DIR / f".tmp_{dest_filename}"
-            temp_files.append(temp_path)
-            GLOBAL_STORAGE_MANAGER.mark_active(temp_path)
-
-            header = await upload_file.read(32)
-            if not verify_magic_bytes(header, suffix):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"File content does not match expected format for {d}.",
-                )
-
-            await upload_file.seek(0)
-            file_bytes = 0
-            with temp_path.open("wb") as out:
-                while chunk := await upload_file.read(65536):
-                    file_bytes += len(chunk)
-                    if file_bytes > MAX_VIDEO_UPLOAD_SIZE_BYTES:
-                        raise HTTPException(
-                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            detail=f"Video for {d} exceeds 150 MB limit.",
-                        )
-                    if base_usage + total_size + file_bytes > MAX_STORAGE_BYTES:
-                        raise HTTPException(
-                            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
-                            detail="Storage quota exceeded (500 MB limit reached).",
-                        )
-                    out.write(chunk)
-
-            if file_bytes == 0:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Video for {d} is empty.",
-                )
-
-            # Deep video file validation (dimensions, decodability, duration, frame count)
-            try:
-                validate_video_file(temp_path)
-            except ValueError as ve:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid video for {d}: {ve}",
-                )
-
-            temp_path.replace(dest_path)
-            GLOBAL_STORAGE_MANAGER.unmark_active(temp_path)
-            GLOBAL_STORAGE_MANAGER.mark_active(dest_path)
-            total_size += file_bytes
-            saved_paths[d] = dest_path
-
-        # Release initial reservation; uploaded files are now committed on disk and tracked
-        GLOBAL_STORAGE_MANAGER.release(reservation_id)
-        reservation_id = None
-
+            for d, upload_file in provided_files.items()
+        }
+        saved_paths = {d: path for d, (path, _) in stored.items()}
+        sample_fps = max(0.5, min(10.0, sample_fps))
+        job.claim(f"{job.kind}:{sample_fps}:" + ",".join(f"{d}={digest}" for d, (_, digest) in stored.items()))
         sanitized_name = sanitize_junction_name(junction_name or "Multi-Camera Junction")
-        result = analyse_multi_directional_videos(
+        result = await job.run(
+            analyse_multi_directional_videos,
             saved_paths,
             UPLOAD_DIR,
-            sample_fps=max(0.5, min(10.0, sample_fps)),
+            cancellation_check=job.cancelled,
+            sample_fps=sample_fps,
         )
 
         report = create_signal_plan(
@@ -941,44 +1109,14 @@ async def analyse_multi_video_endpoint(
             report["normalized_observation"] = obs_bundle
         except Exception as obs_exc:
             LOGGER.warning("Normalized camera observation ingestion skipped: %s", obs_exc)
-        cleanup_storage(UPLOAD_DIR, REPORT_DIR)
         return save_report_atomic(report, REPORT_DIR, source_channel="api")
-    except HTTPException:
-        for p in temp_files:
-            if p and p.is_file():
-                p.unlink(missing_ok=True)
-            GLOBAL_STORAGE_MANAGER.unmark_active(p)
-        for p in saved_paths.values():
-            if p and p.is_file():
-                p.unlink(missing_ok=True)
-            GLOBAL_STORAGE_MANAGER.unmark_active(p)
-        raise
-    except Exception as exc:
-        for p in temp_files:
-            if p and p.is_file():
-                p.unlink(missing_ok=True)
-            GLOBAL_STORAGE_MANAGER.unmark_active(p)
-        for p in saved_paths.values():
-            if p and p.is_file():
-                p.unlink(missing_ok=True)
-            GLOBAL_STORAGE_MANAGER.unmark_active(p)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
-    finally:
-        for p in temp_files:
-            if p and p.is_file():
-                p.unlink(missing_ok=True)
-            GLOBAL_STORAGE_MANAGER.unmark_active(p)
-        for p in saved_paths.values():
-            GLOBAL_STORAGE_MANAGER.unmark_active(p)
-        if reservation_id:
-            GLOBAL_STORAGE_MANAGER.release(reservation_id)
 
 
 @app.get("/api/reports/{report_id}")
 def get_report(
     report_id: str,
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
 ) -> dict:
     enforce_rate_limit(request, category="reports")
     if not report_id.isalnum():
@@ -988,15 +1126,25 @@ def get_report(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     if not report_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
-    return read_report_atomic(report_path)
+    return open_report(report_path)
+
+
+def _one_change_at_a_time(endpoint):
+    """Nobody else changes a report between reading and writing it, so no change gets lost (UF-22)."""
+    @functools.wraps(endpoint)
+    def locked(*args, **kwargs):
+        with _report_file_lock:
+            return endpoint(*args, **kwargs)
+    return locked
 
 
 @app.put("/api/reports/{report_id}/cycle")
+@_one_change_at_a_time
 def update_report_cycle(
     report_id: str,
     payload: CycleUpdateInput,
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_REPORTS_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_REPORTS_WRITE))],
 ) -> dict:
     enforce_rate_limit(request, category="reports")
     if not report_id.isalnum():
@@ -1007,7 +1155,7 @@ def update_report_cycle(
     if not report_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
 
-    report = read_report_atomic(report_path)
+    report = open_report(report_path)
     updated_report = create_signal_plan(
         report["counts"],
         junction_name=report["junction_name"],
@@ -1031,11 +1179,12 @@ def update_report_cycle(
 
 
 @app.put("/api/reports/{report_id}/counts")
+@_one_change_at_a_time
 def update_report_counts(
     report_id: str,
     payload: CountsInput,
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_REPORTS_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_REPORTS_WRITE))],
 ) -> dict:
     enforce_rate_limit(request, category="reports")
     if not report_id.isalnum():
@@ -1047,7 +1196,7 @@ def update_report_counts(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
 
     counts = _validate_counts(payload.counts)
-    report = read_report_atomic(report_path)
+    report = open_report(report_path)
     analysis_note = report.get("analysis_note") or ""
     review_note = (
         "Directional counts were reviewed and corrected manually; the original detections are unchanged."
@@ -1079,47 +1228,83 @@ def update_report_counts(
 @app.get("/api/directions")
 def get_directions(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
 ) -> dict:
     enforce_rate_limit(request, category="general")
     return {"directions": list(DIRECTIONS)}
-
-
-class VitApproach(BaseModel):
-    from_deg: float = Field(ge=0, le=360)
-    vehicles: int = Field(ge=0, le=500)
-    stopped: int = Field(ge=0, le=500)
-    wait_seconds: float = Field(ge=0, le=100000)
-    emergency: bool = False
-
-
-class VitJunction(BaseModel):
-    id: str = Field(pattern=r"^J\d{1,6}$")
-    name: str = Field(min_length=1, max_length=100)
-    current: int = Field(ge=0, le=7)
-    elapsed: float = Field(ge=0, le=1000000)
-    approaches: list[VitApproach] = Field(min_length=2, max_length=8)
-
-    @model_validator(mode="after")
-    def current_must_exist(self):
-        if self.current >= len(self.approaches):
-            raise ValueError("current must be the index of one of the approaches.")
-        return self
-
-
-class VitControlInput(BaseModel):
-    junctions: list[VitJunction] = Field(min_length=1, max_length=64)
 
 
 @app.post("/api/vit/control")
 def vit_control(
     request: Request,
     payload: VitControlInput,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ) -> dict:
     """Decide the light of every junction in the VIT campus simulation from its live traffic."""
     enforce_rate_limit(request, category="vit_control")
-    return {"commands": control_network([j.model_dump() for j in payload.junctions])}
+    cameras = CAMERA_MONITOR.snapshot(payload.session)
+    return {"commands": control_network([j.model_dump() for j in payload.junctions], cameras), "cameras": cameras}
+
+
+def _picture_step(work, *args):
+    """Runs one step of services.vit_camera. Its errors get their HTTP status."""
+    try:
+        return work(*args)
+    except PictureError as error:
+        headers = {"Retry-After": "5"} if error.status == 429 else None
+        raise HTTPException(status_code=error.status, detail=str(error), headers=headers) from error
+
+
+@app.post("/api/vit/camera-check")
+def vit_camera_check(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    session: Annotated[str, Form(pattern=r"^[\w-]{1,40}$")],
+    camera: Annotated[str, Form(pattern=r"^J\d{1,6}:[0-7]$")],
+    frame_time: Annotated[Optional[float], Form()] = None,
+    file: Annotated[Optional[UploadFile], File()] = None,
+) -> dict:
+    """Judge the newest picture of one junction camera. No picture at all means the camera is offline."""
+    result = assess_frame(_picture_step(read_picture, file.file)) if file is not None else {"status": "offline"}
+    return {**result, **CAMERA_MONITOR.record(session, camera, result["status"], frame_time)}
+
+
+@app.post("/api/vit/camera-count")
+def vit_camera_count(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    zone: Annotated[str, Form(max_length=2000)],
+    file: Annotated[UploadFile, File()],
+) -> dict:
+    """Count the vehicles inside the counting area of one camera picture."""
+    area = _picture_step(parse_zone, zone)
+    frame = _picture_step(read_picture, file.file)
+    return {**assess_frame(frame), **_picture_step(count_in_zone, frame, area, JOBS.limits.image_timeout)}
+
+
+@app.get("/api/camera-zones")
+def get_camera_zones(request: Request, auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))]) -> dict:
+    enforce_rate_limit(request, category="general")
+    return {"zones": {d: load_camera_geometry(d).approach_zone for d in DIRECTIONS}}
+
+
+@app.put("/api/camera-zones/{direction}")
+def put_camera_zone(
+    direction: str,
+    payload: CameraZoneInput,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_REPORTS_WRITE))],
+) -> dict:
+    """Save the counting area of one approach camera. Video analysis then counts only inside it."""
+    enforce_rate_limit(request, category="general")
+    if direction not in DIRECTIONS:
+        raise HTTPException(status_code=404, detail="Unknown direction.")
+    try:
+        save_approach_zone(direction, payload.points)
+    except (OSError, ValueError) as error:
+        LOGGER.error("Could not save the counting area: %s", error)
+        raise HTTPException(status_code=500, detail="The counting area could not be saved.") from error
+    return get_camera_zones(request, auth)
 
 
 if VIT_SIM_DIR.is_dir():
@@ -1128,10 +1313,15 @@ if VIT_SIM_DIR.is_dir():
 
 TRAFFIC_SIM_BASE = "http://127.0.0.1:8765"
 
+class _AddOnMissing:
+    def __getattr__(self, name: str):
+        raise HTTPException(status_code=503, detail="The corridor simulator add-on is not installed.")
+
+
 # The corridor simulator is an optional add-on. Without its modules the rest of the app still
 # runs and only the corridor endpoints answer 503.
 try:
-    from sim_bridge_client import SimBridgeClient
+    from sim_bridge_client import OPERATIONS as SIM_OPERATIONS, KeyUnavailable, SimBridgeClient
     from services.traffic_input import TrafficInputManager
     from services.corridor_runtime import CorridorRuntime
 
@@ -1143,175 +1333,193 @@ except ModuleNotFoundError as exc:
         raise
     LOGGER.warning("Corridor simulator add-on is not installed (%s missing).", exc.name)
 
-    class _AddOnMissing:
-        def __getattr__(self, name: str):
-            raise HTTPException(status_code=503, detail="The corridor simulator add-on is not installed.")
-
     SIM_BRIDGE_CLIENT = GLOBAL_TRAFFIC_INPUT = GLOBAL_CORRIDOR_RUNTIME = _AddOnMissing()
+    SIM_OPERATIONS = {}
+    KeyUnavailable = RuntimeError
 
 
-def _proxy_sim_request(path: str, payload: dict | None = None) -> tuple[int, dict]:
-    import json as _json
-    import urllib.error as _urlerr
-    import urllib.request as _urlreq
+async def _proxy_sim_request(auth: AuthContext, operation: str, payload: Optional[dict] = None) -> tuple[int, dict]:
+    """
+    The only way from an endpoint to the simulator (FH-2). `operation` is a name from SIM_OPERATIONS, never something
+    a caller sent. Its right is checked here again, so an endpoint for reading cannot change anything by mistake.
+    """
+    call = SIM_BRIDGE_CLIENT.call  # answers 503 if the add-on is not installed
+    if SIM_OPERATIONS[operation].scope not in auth.scopes:
+        LOGGER.warning("Refused simulator operation %s: missing scope", operation)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Token lacks the required scope.")
+    return await run_in_threadpool(call, operation, payload)
 
-    url = f"{TRAFFIC_SIM_BASE}{path}"
-    headers = {"Accept": "application/json", "Origin": TRAFFIC_SIM_BASE}
-    data = None
-    method = "GET"
-    if payload is not None:
-        method = "POST"
-        data = _json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
 
-    req = _urlreq.Request(url, data=data, headers=headers, method=method)
-    try:
-        with _urlreq.urlopen(req, timeout=1.5) as resp:
-            return resp.status, _json.loads(resp.read().decode("utf-8"))
-    except _urlerr.HTTPError as he:
+def _sim_answer(code: int, body: dict, fallback: str) -> dict:
+    """The simulator's answer, or an error that fits this API."""
+    if code < 400:
+        return body
+    if code in (400, 404, 409, 422, 429):
+        raise HTTPException(status_code=code, detail=body.get("msg") or fallback)
+    # 401 or 403 means that the backend's own key was refused. The browser must not take that for its own sign-in.
+    raise HTTPException(status_code=503 if code == 503 else 502, detail=body.get("msg") if code in (502, 503) else fallback)
+
+
+def _simulator_junctions() -> list:
+    """The current traffic of the simulator, or nothing if it cannot be reached."""
+    code, body = SIM_BRIDGE_CLIENT.get_junction_states(GLOBAL_TRAFFIC_INPUT.valid_junctions)
+    return body["junctions"] if code == 200 and isinstance(body.get("junctions"), list) else []
+
+
+_corridor_signals: Optional[dict] = None  # the lights of the simulator at the last step
+
+
+def _decide_corridor() -> None:
+    """Decide with the traffic that is stored. Quick, because it asks nobody."""
+    observations = GLOBAL_TRAFFIC_INPUT.get_all_observations()["junctions"]
+    GLOBAL_CORRIDOR_RUNTIME.evaluate(observations, sim_signals=_corridor_signals)
+
+
+def _update_corridor() -> None:
+    """
+    One step of the corridor: take over the simulator's traffic if it is the source, then decide. The server's clock
+    calls this. A POST request decides again at once, and a GET request never does (FM-3). If the simulator cannot be
+    reached, the last values stay.
+    """
+    global _corridor_signals
+    if isinstance(SIM_BRIDGE_CLIENT, _AddOnMissing):
+        return
+    if GLOBAL_TRAFFIC_INPUT.active_source == "simulation":
         try:
-            body = _json.loads(he.read().decode("utf-8"))
-        except Exception:
-            body = {"ok": False, "msg": str(he)}
-        return he.code, body
-    except Exception:
-        return 503, {"ok": False, "connected": False, "msg": "3D TrafficSimulator is not running on 127.0.0.1:8765"}
+            GLOBAL_TRAFFIC_INPUT.ingest_simulation_states(_simulator_junctions())
+        except ValueError as exc:
+            LOGGER.info("Skipping invalid simulation state snapshot: %s", exc)
+    _corridor_signals = None
+    if any(o["is_fresh"] for o in GLOBAL_TRAFFIC_INPUT.get_all_observations()["junctions"].values()):
+        code, state = SIM_BRIDGE_CLIENT.call("state")  # without new traffic the simulator is left alone
+        if code == 200 and isinstance(state.get("signals"), dict):
+            _corridor_signals = state["signals"]
+    _decide_corridor()
 
 
 @app.get("/api/simulator/state")
 async def get_simulator_state(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
 ):
     enforce_rate_limit(request, category="general")
-    code, body = _proxy_sim_request("/api/state")
+    if isinstance(SIM_BRIDGE_CLIENT, _AddOnMissing):
+        return {"connected": False, "state": None, "msg": "The corridor simulator add-on is not installed."}
+    code, body = await _proxy_sim_request(auth, "state")
     if code == 200:
         return {"connected": True, "state": body}
     return {"connected": False, "state": None, "msg": body.get("msg", "Offline")}
 
 
+@app.post("/api/simulator/link")
+def simulator_link(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
+) -> dict:
+    """
+    One-time address that signs one browser tab or frame in to the 3D simulator.
+    The caller's own rights decide the role: without write access the page can only be watched.
+    """
+    enforce_rate_limit(request, category="session")
+    role = "operator" if SCOPE_INFERENCE_WRITE in auth.scopes else "viewer"
+    try:
+        return {"url": SIM_BRIDGE_CLIENT.page_url(role), "role": role}
+    except KeyUnavailable as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+
 @app.post("/api/simulator/corridor")
 async def sync_simulator_corridor(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corridor payload must be an object")
-    code, body = _proxy_sim_request("/api/corridor", payload)
-    if code >= 400:
-        raise HTTPException(status_code=code, detail=body.get("msg", "Failed to configure simulator corridor"))
-    return body
+    payload = await read_body(request, sim_requests.Corridor)
+    return _sim_answer(*await _proxy_sim_request(auth, "corridor", payload), "Failed to configure simulator corridor")
 
 
 @app.post("/api/simulator/select_junction")
 async def select_simulator_junction(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    if not isinstance(payload, dict) or not payload.get("int_id"):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="int_id is required")
-    code, body = _proxy_sim_request("/api/select_junction", {"int_id": str(payload["int_id"])})
-    if code >= 400:
-        raise HTTPException(status_code=code, detail=body.get("msg", "Failed to select junction"))
-    return body
+    payload = await read_body(request, sim_requests.SelectJunction)
+    return _sim_answer(*await _proxy_sim_request(auth, "select_junction", payload), "Failed to select junction")
 
 
 @app.get("/api/v1/bridge/health")
 async def bridge_health(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
 ):
     enforce_rate_limit(request, category="general")
-    _, body = SIM_BRIDGE_CLIENT.check_health()
-    return body
+    _, body = await _proxy_sim_request(auth, "health")
+    return {"bridge_health": SIM_BRIDGE_CLIENT.get_health_status(), **body}
 
 
 @app.get("/api/v1/bridge/junctions")
 async def bridge_junctions(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
 ):
     enforce_rate_limit(request, category="general")
-    code, body = SIM_BRIDGE_CLIENT.get_junction_states()
-    if code >= 400:
-        raise HTTPException(status_code=code, detail=body.get("msg", "Failed to read junction states"))
-    return body
+    return _sim_answer(*await _proxy_sim_request(auth, "junctions"), "Failed to read junction states")
 
 
 @app.get("/api/v1/bridge/metrics")
 async def bridge_metrics(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
 ):
     enforce_rate_limit(request, category="general")
-    code, body = SIM_BRIDGE_CLIENT.get_metrics()
-    if code >= 400:
-        raise HTTPException(status_code=code, detail=body.get("msg", "Failed to read simulation metrics"))
-    return body
+    return _sim_answer(*await _proxy_sim_request(auth, "metrics"), "Failed to read simulation metrics")
 
 
 @app.post("/api/v1/bridge/signal-decision")
 async def bridge_signal_decision(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    code, body = SIM_BRIDGE_CLIENT.submit_signal_decision(payload)
-    if code >= 400:
-        raise HTTPException(status_code=code, detail=body.get("msg", "Signal decision rejected"))
-    return body
+    payload = await read_body(request, sim_requests.SignalDecision)
+    return _sim_answer(*await _proxy_sim_request(auth, "signal_decision", payload), "Signal decision rejected")
 
 
 @app.post("/api/v1/bridge/platoon")
 async def bridge_platoon_event(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    code, body = SIM_BRIDGE_CLIENT.send_platoon_event(payload)
-    if code >= 400:
-        raise HTTPException(status_code=code, detail=body.get("msg", "Platoon event rejected"))
-    return body
+    payload = await read_body(request, sim_requests.PlatoonEvent)
+    return _sim_answer(*await _proxy_sim_request(auth, "platoon", payload), "Platoon event rejected")
 
 
 @app.post("/api/v1/bridge/emergency")
 async def bridge_emergency_event(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    code, body = SIM_BRIDGE_CLIENT.send_emergency_event(payload)
-    if code >= 400:
-        raise HTTPException(status_code=code, detail=body.get("msg", "Emergency event rejected"))
-    return body
+    payload = await read_body(request, sim_requests.EmergencyEvent)
+    return _sim_answer(*await _proxy_sim_request(auth, "emergency", payload), "Emergency event rejected")
 
 
 @app.post("/api/v1/bridge/control")
 async def bridge_control(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Control payload must be an object")
-    code, body = SIM_BRIDGE_CLIENT.control_simulation(str(payload.get("action", "")))
-    if code >= 400:
-        raise HTTPException(status_code=code, detail=body.get("msg", "Control request rejected"))
-    return body
+    payload = await read_body(request, sim_requests.BridgeControl)
+    return _sim_answer(*await _proxy_sim_request(auth, "control", payload), "Control request rejected")
 
 
 @app.get("/api/v1/traffic-input/status")
 async def traffic_input_status(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
 ):
     enforce_rate_limit(request, category="general")
     return GLOBAL_TRAFFIC_INPUT.get_source_status()
@@ -1320,40 +1528,41 @@ async def traffic_input_status(
 @app.post("/api/v1/traffic-input/source")
 async def traffic_input_set_source(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    if not isinstance(payload, dict) or "source" not in payload:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="source is required ('camera' or 'simulation')")
+    payload = await read_body(request, sim_requests.TrafficSource)
     try:
-        active = GLOBAL_TRAFFIC_INPUT.set_active_source(str(payload["source"]))
+        active = GLOBAL_TRAFFIC_INPUT.set_active_source(payload["source"])
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    _decide_corridor()
     return {"ok": True, "active_source": active}
 
 
 @app.get("/api/v1/traffic-input/observations")
 async def traffic_input_observations(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
     source: Optional[str] = Query(default=None),
     junction_id: Optional[str] = Query(default=None),
 ):
     enforce_rate_limit(request, category="general")
     target_src = (source or GLOBAL_TRAFFIC_INPUT.active_source).strip().lower()
-    if target_src == "simulation":
-        code, body = SIM_BRIDGE_CLIENT.get_junction_states(GLOBAL_TRAFFIC_INPUT.valid_junctions)
-        if code == 200 and isinstance(body.get("junctions"), list):
-            try:
-                GLOBAL_TRAFFIC_INPUT.ingest_simulation_states(body["junctions"])
-            except ValueError as exc:
-                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    live: dict[str, dict] = {}
+    if target_src == "simulation":  # shown as it is now, but not stored: a GET changes nothing (FM-3)
+        try:
+            live = GLOBAL_TRAFFIC_INPUT.preview_simulation_states(await run_in_threadpool(_simulator_junctions))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
     try:
         if junction_id:
             obs = GLOBAL_TRAFFIC_INPUT.get_junction_observations(junction_id, source=target_src)
+            obs = live.get(junction_id.strip(), obs)
             return {"active_source": GLOBAL_TRAFFIC_INPUT.active_source, "queried_source": target_src, "observation": obs}
-        return GLOBAL_TRAFFIC_INPUT.get_all_observations(source=target_src)
+        result = GLOBAL_TRAFFIC_INPUT.get_all_observations(source=target_src)
+        result["junctions"].update(live)
+        return result
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1361,47 +1570,36 @@ async def traffic_input_observations(
 @app.post("/api/v1/traffic-input/camera")
 async def traffic_input_ingest_camera(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload must be an object")
+    payload = await read_body(request, sim_requests.CameraObservation)
     try:
         bundle = GLOBAL_TRAFFIC_INPUT.ingest_normalized_bundle(
-            junction_id=str(payload.get("junction_id", "")),
+            junction_id=payload["junction_id"],
             source="camera",
             approaches=payload.get("approaches"),
             timestamp=payload.get("timestamp"),
             observation_id=payload.get("observation_id"),
             expected_junction_id=payload.get("expected_junction_id"),
         )
-        return {"ok": True, "observation": bundle}
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    _decide_corridor()
+    return {"ok": True, "observation": bundle}
 
 
 @app.get("/api/v1/corridor/dashboard-state")
 async def corridor_dashboard_state(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_READ))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_READ))],
 ):
     enforce_rate_limit(request, category="general")
-    sim_code, sim_state = SIM_BRIDGE_CLIENT.get_state()
+    sim_code, sim_state = await _proxy_sim_request(auth, "state")
     sim_connected = sim_code == 200 and isinstance(sim_state, dict)
-
-    if sim_connected and GLOBAL_TRAFFIC_INPUT.active_source == "simulation":
-        j_code, j_body = SIM_BRIDGE_CLIENT.get_junction_states(GLOBAL_TRAFFIC_INPUT.valid_junctions)
-        if j_code == 200 and isinstance(j_body.get("junctions"), list):
-            try:
-                GLOBAL_TRAFFIC_INPUT.ingest_simulation_states(j_body["junctions"])
-            except ValueError as exc:
-                LOGGER.warning("Skipping invalid simulation state snapshot: %s", exc)
 
     obs_all = GLOBAL_TRAFFIC_INPUT.get_all_observations()
     source_status = GLOBAL_TRAFFIC_INPUT.get_source_status()
-    sim_signals = sim_state.get("signals") if sim_connected else None
-    runtime_eval = GLOBAL_CORRIDOR_RUNTIME.evaluate(obs_all.get("junctions", {}), sim_signals=sim_signals)
 
     return {
         "bridge_health": SIM_BRIDGE_CLIENT.get_health_status(),
@@ -1414,66 +1612,60 @@ async def corridor_dashboard_state(
             **source_status,
             "observations": obs_all.get("junctions", {}),
         },
-        **runtime_eval,
+        **GLOBAL_CORRIDOR_RUNTIME.snapshot(),
     }
 
 
 @app.post("/api/v1/corridor/control-mode")
 async def corridor_set_control_mode(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    if not isinstance(payload, dict) or "mode" not in payload:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="mode is required")
+    payload = await read_body(request, sim_requests.ControlMode)
     try:
-        mode = GLOBAL_CORRIDOR_RUNTIME.set_control_mode(str(payload["mode"]))
+        mode = GLOBAL_CORRIDOR_RUNTIME.set_control_mode(payload["mode"])
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
     # Sync simulator mode when connected (fixed vs coordinated)
     sim_mode = "fixed" if mode in ("fixed", "independent_adaptive") else "coordinated"
-    SIM_BRIDGE_CLIENT._request("POST", "/api/signal_mode", {"mode": sim_mode})
+    await _proxy_sim_request(auth, "signal_mode", {"mode": sim_mode})
+    _decide_corridor()
     return {"ok": True, "control_mode": mode, "simulator_signal_mode": sim_mode}
 
 
 @app.post("/api/v1/corridor/scenario")
 async def corridor_select_scenario(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json()
-    if not isinstance(payload, dict) or not payload.get("scenario"):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="scenario is required")
-    sc_id = str(payload["scenario"]).strip()
-    GLOBAL_CORRIDOR_RUNTIME.scenario = sc_id
-    code, body = SIM_BRIDGE_CLIENT._request("POST", "/api/scenario", {"scenario": sc_id})
-    if code >= 400:
-        return {"ok": False, "scenario": sc_id, "simulator_synced": False, "msg": body.get("msg", "Simulator offline")}
+    payload = await read_body(request, sim_requests.Scenario)
+    sc_id = payload["scenario"]
+    code, body = await _proxy_sim_request(auth, "scenario", payload)
+    if code == 400:  # the simulator does not know this scenario
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=body["msg"])
+    if code > 400:  # the scenario runs in the simulator only, so the old one stays (FM-3)
+        current = GLOBAL_CORRIDOR_RUNTIME.snapshot()["scenario"]
+        return {"ok": False, "scenario": current, "simulator_synced": False, "msg": body.get("msg", "Simulator offline")}
+    GLOBAL_CORRIDOR_RUNTIME.set_scenario(sc_id)
     return {"ok": True, "scenario": sc_id, "simulator_synced": True}
 
 
 @app.post("/api/v1/corridor/emergency/simulate")
 async def corridor_simulate_emergency(
     request: Request,
-    auth_token: Annotated[str, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
+    auth: Annotated[AuthContext, Depends(require_scope(SCOPE_INFERENCE_WRITE))],
 ):
     enforce_rate_limit(request, category="general")
-    payload = await request.json() if await request.body() else {}
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload must be an object")
-    src = str(payload.get("source_junction", "INT_A"))
-    route = payload.get("destination_route", ["INT_A", "INT_B", "INT_C"])
-    app_dir = str(payload.get("approach", "NORTH")).upper()
-    eta = float(payload.get("eta_seconds", 6.0))
+    payload = await read_body(request, sim_requests.SimulateEmergency, empty={})
     try:
         res = GLOBAL_CORRIDOR_RUNTIME.trigger_simulated_emergency(
-            source_junction=src,
-            destination_route=route,
-            approach=app_dir,
-            eta_seconds=eta,
+            source_junction=payload["source_junction"],
+            destination_route=payload["destination_route"],
+            approach=payload["approach"].upper(),
+            eta_seconds=payload["eta_seconds"],
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
@@ -1481,7 +1673,8 @@ async def corridor_simulate_emergency(
     ev = dict(res["event"])
     ev["schema_version"] = "1.0.0"
     ev["message_id"] = f"sim_emg_{ev['emergency_id']}"
-    sim_code, sim_body = SIM_BRIDGE_CLIENT.send_emergency_event(ev, GLOBAL_TRAFFIC_INPUT.valid_junctions)
+    sim_code, sim_body = await _proxy_sim_request(auth, "emergency", ev)
+    _decide_corridor()
     return {"ok": True, **res, "simulator_forwarded": sim_code == 200, "simulator_response": sim_body}
 
 
@@ -1512,18 +1705,7 @@ if FRONTEND_DIST_DIR:
                 response = FileResponse(index_file)
                 response.headers["Cache-Control"] = "no-store"
                 response.headers["Pragma"] = "no-cache"
-                try:
-                    token = get_or_create_api_token()
-                    response.set_cookie(
-                        key="urban_flow_token",
-                        value=token,
-                        httponly=True,
-                        samesite="strict",
-                        secure=False,
-                        path="/",
-                    )
-                except Exception:
-                    pass
+                # The page is public. It carries no credential and never starts a session (UF-01).
                 return response
 
         # Static file check (favicon.ico, logo images, robots.txt, assets/*, etc.)

@@ -123,7 +123,7 @@
   let latestState = null;
   async function pollState() {
     try {
-      const res = await fetch("/api/state");
+      const res = await simFetch("/api/state");
       latestState = await res.json();
       if (latestState.corridor) city.syncCorridor(latestState.corridor);
       city.updateSelectionHighlight(latestState.selected_junction || ui.selectedInt);

@@ -14,7 +14,9 @@ echo  Urban Flow - Desktop Shortcut Setup
 echo ============================================================
 echo.
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$sh = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $link = $sh.CreateShortcut(\"$desktop\Urban Flow.lnk\"); $link.TargetPath = '%~dp0frontend\node_modules\electron\dist\electron.exe'; $link.Arguments = '\"%~dp0frontend\"'; $link.WorkingDirectory = '%~dp0frontend'; $link.IconLocation = '%~dp0frontend\public\favicon.ico,0'; $link.Description = 'Urban Flow - Adaptive Traffic Signal System'; $link.Save(); Write-Host 'Shortcut created on Desktop successfully!'"
+REM The folder name goes to PowerShell as a value. Written into the command, a name with an apostrophe could run as code (UF-17).
+set "UF_DIR=%CD%\"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$d = $env:UF_DIR; $sh = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $link = $sh.CreateShortcut($desktop + '\Urban Flow.lnk'); $link.TargetPath = $d + 'frontend\node_modules\electron\dist\electron.exe'; $link.Arguments = [char]34 + $d + 'frontend' + [char]34; $link.WorkingDirectory = $d + 'frontend'; $link.IconLocation = $d + 'frontend\public\favicon.ico,0'; $link.Description = 'Urban Flow - Adaptive Traffic Signal System'; $link.Save(); Write-Host 'Shortcut created on Desktop successfully!'"
 
 if errorlevel 1 (
     echo [ERROR] Could not create Desktop shortcut automatically.

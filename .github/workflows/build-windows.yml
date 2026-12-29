@@ -9,70 +9,138 @@ name: Build Windows Deliverables
 
 on:
   workflow_dispatch:
+    inputs:
+      production:
+        description: "Signed production release (a version tag always is one)"
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
+env:
+  PRODUCTION: ${{ github.event_name == 'push' || inputs.production == true }}
+
 jobs:
+  # UF-18: a production release is built only after all checks passed, and only from the main branch
+  checks:
+    if: github.event_name == 'push' || inputs.production == true
+    uses: ./.github/workflows/ci.yml
+
   build-windows:
     name: Build Setup Executable & Standalone Zip
+    needs: checks
+    if: ${{ !cancelled() && (needs.checks.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.production != true)) }}
     runs-on: windows-latest
+    timeout-minutes: 90
+    # In Settings > Environments, "release" can ask for an approval and hold the signing secrets
+    environment: ${{ (github.event_name == 'push' || inputs.production == true) && 'release' || 'development' }}
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          python-version: "3.11"
-          cache: "pip"
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the Source of a Production Release
+        if: env.PRODUCTION == 'true'
+        shell: powershell
+        run: |
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) { throw "A production release must be built from a commit of the main branch" }
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
 
       - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
-          cache: "npm"
-          cache-dependency-path: "frontend/package-lock.json"
 
       - name: Install Frontend Dependencies & Build Static Assets
         working-directory: frontend
         run: |
-          npm ci || npm install
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw "The packages do not match package-lock.json" }
           npm run build
+          if ($LASTEXITCODE -ne 0) { throw "The frontend could not be built" }
 
       - name: Install Python Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
+          python -m pip install --require-hashes --only-binary=:all: -r .github/locks/backend.txt
 
-      - name: Compile C# Launcher, Setup, and Updater
+      - name: Release Security Check
+        run: python release_packaging.py check --strict
+
+      # Stops before the long build if a production release cannot be signed
+      - name: Check Signing Settings
+        if: env.PRODUCTION == 'true'
+        env:
+          URBAN_FLOW_SIGN_PUBLISHER: ${{ vars.URBAN_FLOW_SIGN_PUBLISHER }}
+          URBAN_FLOW_SIGN_PFX_BASE64: ${{ env.PRODUCTION == 'true' && secrets.URBAN_FLOW_SIGN_PFX_BASE64 || '' }}
+          URBAN_FLOW_SIGN_PFX_PASSWORD: ${{ env.PRODUCTION == 'true' && secrets.URBAN_FLOW_SIGN_PFX_PASSWORD || '' }}
+        run: python windows_signing.py preflight
+
+      - name: Compile C# Launcher and Updater
         shell: powershell
         run: |
-          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          if (!(Test-Path $csc)) {
-            $csc = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
-          }
-          Write-Host "Compiling with: $csc"
-          & $csc /target:winexe /out:"Urban Flow.exe" launcher.cs
-          if ($LASTEXITCODE -ne 0) { throw "Compilation of launcher.cs failed with exit code $LASTEXITCODE" }
-          & $csc /target:winexe /out:"updater.exe" updater.cs
-          if ($LASTEXITCODE -ne 0) { throw "Compilation of updater.cs failed with exit code $LASTEXITCODE" }
+          cmd /c ".\build-launcher.bat"
+          if ($LASTEXITCODE -ne 0) { throw "Compilation of launcher.cs or updater.cs failed with exit code $LASTEXITCODE" }
 
       - name: Build Setup Installer
         shell: powershell
+        env:
+          URBAN_FLOW_SIGN_PUBLISHER: ${{ vars.URBAN_FLOW_SIGN_PUBLISHER }}
+          URBAN_FLOW_SIGN_PFX_BASE64: ${{ env.PRODUCTION == 'true' && secrets.URBAN_FLOW_SIGN_PFX_BASE64 || '' }}
+          URBAN_FLOW_SIGN_PFX_PASSWORD: ${{ env.PRODUCTION == 'true' && secrets.URBAN_FLOW_SIGN_PFX_PASSWORD || '' }}
         run: |
-          python build_setup_exe.py --rebuild-zip --source="$PWD" --out="$PWD\Urban Flow Setup.exe"
+          $mode = @(); if ($env:PRODUCTION -eq 'true') { $mode = @('--production') }
+          python build_setup_exe.py --rebuild-zip --strict --source="$PWD" --out="$PWD\Urban Flow Setup.exe" @mode
+          if ($LASTEXITCODE -ne 0) { throw "Release blocked, signing failed or installer build failed" }
 
       - name: Build Standalone Zip
         shell: powershell
+        env:
+          URBAN_FLOW_SIGN_PUBLISHER: ${{ vars.URBAN_FLOW_SIGN_PUBLISHER }}
         run: |
-          python make_standalone_zip.py
+          $mode = @(); if ($env:PRODUCTION -eq 'true') { $mode = @('--production') }
+          python make_standalone_zip.py --out="$PWD\Urban-Flow-v1.0-Standalone.zip" @mode
+          if ($LASTEXITCODE -ne 0) { throw "Release blocked, signing failed or standalone build failed" }
+
+      - name: Verify Finished Archives
+        shell: powershell
+        run: |
+          python release_packaging.py verify urban_flow_payload.zip
+          if ($LASTEXITCODE -ne 0) { throw "The payload did not pass the security check" }
+          python release_packaging.py verify Urban-Flow-v1.0-Standalone.zip --prefix Urban-Flow/
+          if ($LASTEXITCODE -ne 0) { throw "The standalone ZIP did not pass the security check" }
+
+      - name: Verify Signatures of the Production Release
+        if: env.PRODUCTION == 'true'
+        shell: powershell
+        env:
+          URBAN_FLOW_SIGN_PUBLISHER: ${{ vars.URBAN_FLOW_SIGN_PUBLISHER }}
+        run: |
+          python windows_signing.py verify "Urban Flow Setup.exe" urban_flow_payload.zip
+          if ($LASTEXITCODE -ne 0) { throw "The installer is not properly signed" }
+          python windows_signing.py verify Urban-Flow-v1.0-Standalone.zip --prefix Urban-Flow/
+          if ($LASTEXITCODE -ne 0) { throw "The standalone ZIP is not properly signed" }
 
       - name: Upload Deliverables as Workflow Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: Urban-Flow-Windows-Deliverables
+          name: Urban-Flow-Windows-${{ env.PRODUCTION == 'true' && 'Signed-Release' || 'UNSIGNED-Development' }}
           path: |
             Urban Flow Setup.exe
             Urban-Flow-v1.0-Standalone.zip
+            urban_flow_payload.manifest.json
+            Urban-Flow-v1.0-Standalone.manifest.json
+            Urban Flow Setup.signing.json
+            Urban-Flow-v1.0-Standalone.signing.json
+          if-no-files-found: error
           retention-days: 30

@@ -34,11 +34,12 @@ if not defined PY_EXE (
     exit /b 1
 )
 
-if exist "%~dp0launch_app.py" (
-    "%PY_EXE%" "%~dp0launch_app.py"
-    exit /b 0
+if not exist "%~dp0launch_app.py" (
+    echo [ERROR] Application launcher script was not found.
+    pause
+    exit /b 1
 )
-
-echo [ERROR] Application launcher script was not found.
-pause
-exit /b 1
+"%PY_EXE%" "%~dp0launch_app.py"
+set "RESULT=%ERRORLEVEL%"
+if not "%RESULT%"=="0" pause
+exit /b %RESULT%

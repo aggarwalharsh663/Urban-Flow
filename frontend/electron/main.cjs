@@ -19,6 +19,30 @@ const {
   validateExternalUrl,
   openExternalUrl,
 } = require('./url-utils.cjs');
+const { writeChunkWithBackpressure } = require('./stream-utils.cjs');
+const {
+  MAX_JSON_BYTES,
+  OPERATIONS,
+  VIT_CONTROL,
+  CAMERA_ZONES,
+  SAVE_CAMERA_ZONE,
+  UPLOAD_SETTINGS,
+  MULTI_VIDEO_SETTINGS,
+  ContractError,
+  checkInput,
+  checkFormSettings,
+} = require('./ipc-contract.cjs');
+const { APP_ORIGIN, VIT_SIM_PATH, isAllowedOrigin, isAllowedFrame, guardAppRequests, registerOperations } = require('./ipc-guard.cjs');
+const {
+  UploadError,
+  resolveContainedPath,
+  readApprovedFile,
+  readApprovedMedia,
+  verifyMagicBytes,
+  stageUpload,
+  removeFile,
+} = require('./safe-files.cjs');
+const { workerEnvironment } = require('./worker-env.cjs');
 
 // Register custom scheme 'app' before ready
 protocol.registerSchemesAsPrivileged([
@@ -35,9 +59,20 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const LOG_FILE = path.join(__dirname, 'electron.log');
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+let logBytes = null;
 function log(...args) {
   const msg = `[${new Date().toISOString()}] ${args.join(' ')}`;
-  try { fs.appendFileSync(LOG_FILE, msg + '\n', 'utf-8'); } catch (e) {}
+  try {
+    // At most two files of 5 MB (UF-24)
+    if (logBytes === null) logBytes = fs.existsSync(LOG_FILE) ? fs.statSync(LOG_FILE).size : 0;
+    if (logBytes > MAX_LOG_BYTES) {
+      fs.renameSync(LOG_FILE, LOG_FILE + '.old');
+      logBytes = 0;
+    }
+    logBytes += Buffer.byteLength(msg) + 1;
+    fs.appendFileSync(LOG_FILE, msg + '\n', 'utf-8');
+  } catch (e) {}
   console.log(msg);
 }
 
@@ -101,6 +136,8 @@ const BACKEND_DIR = path.join(ROOT_DIR, 'backend');
 const UPLOAD_DIR = path.join(BACKEND_DIR, 'uploads');
 const CLIENT_DIR = path.join(FRONTEND_DIR, 'dist', 'client');
 const INDEX_HTML = path.join(CLIENT_DIR, 'index.html');
+const VIT_SIM_DIR = path.join(FRONTEND_DIR, '..', 'vit_sim');
+const VIT_SIM_EXTS = new Set(['.html', '.js', '.css', '.json', '.bin', '.jpg', '.png', '.woff2']);
 
 if (!fs.existsSync(UPLOAD_DIR)) {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -122,6 +159,12 @@ const ICON_PATH = fs.existsSync(icoPath) ? icoPath : pngPath;
 
 // --- Security Limits & AllowLists ---
 const MAX_UPLOAD_SIZE = 100 * 1024 * 1024; // 100 MB prototype limit
+const MAX_VIDEO_UPLOAD_SIZE = 150 * 1024 * 1024; // 150 MB per video of a directional upload
+const MAX_CAMERA_PICTURE_SIZE = 8 * 1024 * 1024; // as in backend/services/vit_camera.py
+const FORM_OVERHEAD = 1024 * 1024; // field names, boundaries and settings around the files
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png']);
+const VIDEO_EXTS = new Set(['.mp4', '.avi']);
+const MAX_PENDING_REQUESTS = 64;
 const ALLOWED_UPLOAD_EXTS = new Set(['.jpg', '.jpeg', '.png', '.mp4', '.avi']);
 const ALLOWED_CLIENT_EXTS = new Set([
   '.html', '.js', '.mjs', '.css', '.json',
@@ -149,17 +192,58 @@ const mimeTypes = {
 };
 
 // Security Headers
-const CSP_HEADER = (
+// `scripts`: hashes of the page's own inline scripts. No other inline script runs (FM-1).
+const contentPolicy = (scripts = '') => (
   "default-src 'self' app:; " +
-  "script-src 'self' app: 'unsafe-inline'; " +
-  "style-src 'self' app: 'unsafe-inline' https://fonts.googleapis.com; " +
+  `script-src 'self' app:${scripts}; ` +
+  "style-src 'self' app: 'unsafe-inline' https://fonts.googleapis.com/css2; " +
   "img-src 'self' app: data: blob:; " +
   "media-src 'self' app: blob:; " +
   "font-src 'self' app: data: https://fonts.gstatic.com; " +
-  "connect-src 'self' app: http://127.0.0.1:8000; " +
+  "connect-src 'self' app:; " +
   "frame-src 'self' http://127.0.0.1:8765; " +
-  "frame-ancestors 'none';"
+  "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"
 );
+
+function scriptHashes(html) {
+  const inline = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)];
+  // As the browser reads it: a zero character becomes U+FFFD, and every line ends with \n
+  return inline.map(([, code]) =>
+    ` 'sha256-${crypto.createHash('sha256').update(code.replace(/\0/g, '\uFFFD').replace(/\r\n?/g, '\n')).digest('base64')}'`).join('');
+}
+
+const pagePolicy = (html) => contentPolicy(scriptHashes(html));
+
+// The same rules as _build_vit_sim_csp in backend/main.py. The sandbox keeps the simulation away from the app around it.
+const vitSimPolicy = (html) => (
+  "default-src 'self'; " +
+  `script-src 'self'${scriptHashes(html)}; ` +
+  "style-src 'self' 'unsafe-inline'; " +
+  "font-src 'self'; " +
+  "img-src 'self' data: blob: https://mt1.google.com/vt/ https://tile.openstreetmap.org " +
+  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/; " +
+  "media-src 'self' blob:; connect-src 'self' blob: data:; frame-src 'none'; " +
+  `object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors ${APP_ORIGIN}; ` +
+  "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox"
+);
+
+/** A file of the VIT campus simulation, or 404. */
+function vitSimResponse(pathname) {
+  const file = readApprovedFile(VIT_SIM_DIR, pathname.substring(VIT_SIM_PATH.length - 1), VIT_SIM_EXTS);
+  if (!file) return new Response('Not Found', { status: 404, headers: applySecurityHeaders({ 'content-type': 'text/plain' }) });
+  const headers = applySecurityHeaders({
+    'content-type': mimeTypes[file.ext] || 'application/octet-stream',
+    'cache-control': 'no-cache',
+    // The sandboxed page counts as a foreign page for its own pictures and data. These files are public.
+    'cross-origin-resource-policy': 'cross-origin',
+    'access-control-allow-origin': 'null',
+  });
+  if (file.ext === '.html') {
+    headers['content-security-policy'] = vitSimPolicy(file.data.toString('utf-8'));
+    delete headers['x-frame-options']; // frame-ancestors decides: only the app may show it
+  }
+  return new Response(file.data, { headers });
+}
 
 function applySecurityHeaders(headers = {}) {
   return Object.assign({
@@ -168,159 +252,15 @@ function applySecurityHeaders(headers = {}) {
     'referrer-policy': 'strict-origin-when-cross-origin',
     'cross-origin-opener-policy': 'same-origin',
     'cross-origin-resource-policy': 'same-origin',
-    'content-security-policy': CSP_HEADER,
+    'content-security-policy': contentPolicy(),
   }, headers);
-}
-
-function isAllowedOrigin(urlStr) {
-  try {
-    const parsed = new URL(urlStr);
-    return parsed.protocol === 'app:' && parsed.hostname === 'urbanflow';
-  } catch {
-    return false;
-  }
-}
-
-// Anti-Path-Traversal containment validator (Finding 2)
-function safeDecodeURI(uri) {
-  let current = uri;
-  for (let i = 0; i < 5; i++) {
-    try {
-      const decoded = decodeURIComponent(current);
-      if (decoded === current) break;
-      current = decoded;
-    } catch (e) {
-      return null; // Malformed URI encoding
-    }
-  }
-  return current;
-}
-
-function resolveContainedPath(baseDir, requestedPath, allowedExtensions = null) {
-  // Fail-closed if allowedExtensions is omitted, null, empty, or not a Set (Item 3)
-  if (!allowedExtensions || !(allowedExtensions instanceof Set) || allowedExtensions.size === 0) {
-    return null;
-  }
-
-  const decoded = safeDecodeURI(requestedPath);
-  if (decoded === null) return null;
-  // Reject null bytes, backslashes, control characters
-  if (/[\0\x00-\x1f\\]/.test(decoded)) return null;
-
-  // Normalize path
-  const normalized = path.posix.normalize(decoded);
-  // Ensure it doesn't escape via ..
-  const parts = normalized.split('/').filter(p => p && p !== '.');
-  if (parts.some(p => p === '..')) return null;
-
-  const resolved = path.resolve(baseDir, parts.join(path.sep));
-  const relative = path.relative(baseDir, resolved);
-
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    return null; // Outside base directory
-  }
-
-  // Reject sensitive dotfiles and blacklisted extensions
-  const baseName = path.basename(resolved).toLowerCase();
-  if (baseName.startsWith('.') || baseName.endsWith('.env') || baseName.endsWith('.py') || baseName.endsWith('.pt') || baseName.endsWith('.lock') || baseName.endsWith('.cs') || baseName.endsWith('.bat') || baseName.endsWith('.vbs')) {
-    return null;
-  }
-
-  const ext = path.extname(resolved).toLowerCase();
-  if (!allowedExtensions.has(ext)) {
-    return null; // Disallowed extension
-  }
-
-  return resolved;
-}
-
-// Magic bytes validator (Finding 4 & 7)
-function verifyMagicBytes(buffer, ext) {
-  if (!buffer || buffer.length < 4) return false;
-  if (ext === '.jpg' || ext === '.jpeg') {
-    return buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF;
-  }
-  if (ext === '.png') {
-    return (
-      buffer.length >= 8 &&
-      buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47 &&
-      buffer[4] === 0x0D && buffer[5] === 0x0A && buffer[6] === 0x1A && buffer[7] === 0x0A
-    );
-  }
-  if (ext === '.mp4') {
-    return buffer.length >= 8 && buffer.slice(4, 8).toString('latin1') === 'ftyp';
-  }
-  if (ext === '.avi') {
-    return buffer.length >= 12 && buffer.slice(0, 4).toString('latin1') === 'RIFF' && buffer.slice(8, 12).toString('latin1') === 'AVI ';
-  }
-  return false;
-}
-
-/**
- * Write a buffer chunk to a writable stream honoring stream backpressure.
- * When the internal stream buffer is full (write() returns false), pauses reading
- * and awaits the 'drain' event or catches premature errors/closure.
- *
- * If the stream is already destroyed or closed on entry, rejects immediately.
- * Registers drain/close/error listeners BEFORE calling write() so that any
- * synchronous error emission from write() on a destroyed stream is captured.
- */
-function writeChunkWithBackpressure(writeStream, chunk) {
-  if (writeStream.destroyed || writeStream.closed) {
-    return Promise.reject(new Error('Upload stream closed prematurely before drain.'));
-  }
-
-  // Register listeners BEFORE write() so that if the stream is destroyed
-  // between our guard check and write() — causing an immediate 'error' or
-  // 'close' event — we capture it rather than leaving it unhandled.
-  return new Promise((resolve, reject) => {
-    function onDrain() {
-      cleanup();
-      resolve();
-    }
-    function onClose() {
-      cleanup();
-      reject(new Error('Upload stream closed prematurely before drain.'));
-    }
-    function onError(err) {
-      cleanup();
-      reject(err);
-    }
-
-    function cleanup() {
-      writeStream.removeListener('drain', onDrain);
-      writeStream.removeListener('close', onClose);
-      writeStream.removeListener('error', onError);
-    }
-
-    writeStream.once('drain', onDrain);
-    writeStream.once('close', onClose);
-    writeStream.once('error', onError);
-
-    let needsDrain;
-    try {
-      needsDrain = !writeStream.write(chunk);
-    } catch (syncErr) {
-      // write() threw synchronously (some Node versions do this on destroyed streams)
-      cleanup();
-      reject(new Error('Upload stream closed prematurely before drain.'));
-      return;
-    }
-
-    // If write() returned true the buffer accepted the chunk — no drain needed
-    if (!needsDrain) {
-      cleanup();
-      resolve();
-    }
-    // else: needsDrain === true → wait for drain/close/error via registered listeners
-  });
 }
 
 // --- Portless Python IPC Bridge (stdin / stdout pipes) ---
 const pendingRequests = new Map();
 let isWorkerReady = false;
 let workerReadyResolve = null;
-const workerReadyPromise = new Promise((resolve) => {
+let workerReadyPromise = new Promise((resolve) => {
   workerReadyResolve = resolve;
 });
 
@@ -340,6 +280,11 @@ const ACTION_SCOPES = {
   'analyse-image': 'inference:write',
   'analyse-video': 'inference:write',
   'analyse-multi-video': 'inference:write',
+  'vit-control': 'inference:write',
+  'camera-check': 'inference:write',
+  'camera-count': 'inference:write',
+  'camera-zones': 'read',
+  'save-camera-zone': 'reports:write',
   'cancel': 'admin',
 };
 
@@ -383,10 +328,10 @@ function sanitizeErrorMessage(msg) {
     clean = clean.replaceAll(IPC_SESSION_TOKEN, '[REDACTED_TOKEN]');
   }
 
-  // Redact local Windows absolute paths (e.g. C:\Users\... -> file.ext)
-  clean = clean.replace(/[a-zA-Z]:\\(?:[^"'\s\n\r<>]+\\)+[^"'\s\n\r<>]*/g, (matched) => {
-    return path.basename(matched) || '[path]';
-  });
+  // Redact local Windows and network paths, also with spaces or forward slashes (C:\Users\My Name\file.ext -> file.ext)
+  clean = clean.replace(/(?:(?<![a-zA-Z])[a-zA-Z]:[\\/]|\\\\)(?:[^"'<>|\r\n:*?\\/]+[\\/]+)*([^"'<>|\s:*?\\/]*)/g, (_, last) => (
+    /\.[a-zA-Z0-9]+[.,;)]?$/.test(last) ? last : '[path]'
+  ));
 
   // Redact POSIX system absolute paths (e.g. /home/..., /Users/... -> file.ext), preserving API routes like /api/...
   clean = clean.replace(/\/(?:home|Users|usr|var|tmp|etc|opt|root|proc)(?:\/[a-zA-Z0-9_.-]+)+/gi, (matched) => {
@@ -426,6 +371,30 @@ function createErrorResponse(message, status = 400, extraHeaders = {}) {
   });
 }
 
+const workerStarts = [];
+
+/** The worker is gone: waiting requests end now, and the next request may start it again (UF-24). */
+function workerEnded(worker) {
+  if (pythonProcess !== worker) return;
+  pythonProcess = null;
+  isWorkerReady = false;
+  if (workerReadyResolve) workerReadyResolve();
+  workerReadyPromise = new Promise((resolve) => { workerReadyResolve = resolve; });
+  for (const { reject } of pendingRequests.values()) reject(new Error('Python worker terminated unexpectedly.'));
+  pendingRequests.clear();
+}
+
+/** At most 3 new starts in 10 minutes, so a worker that always crashes does not run in a circle. */
+function restartWorkerIfNeeded() {
+  if (pythonProcess || isQuitting) return;
+  const now = Date.now();
+  while (workerStarts.length && now - workerStarts[0] > 600000) workerStarts.shift();
+  if (workerStarts.length >= 3) return;
+  workerStarts.push(now);
+  log('The Python worker had ended. Starting it again.');
+  startPythonWorker();
+}
+
 function startPythonWorker() {
   log('Spawning portless Python worker:', PYTHON_EXE, WORKER_SCRIPT);
 
@@ -437,11 +406,12 @@ function startPythonWorker() {
         cwd: BACKEND_DIR,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: Object.assign({}, process.env, {
+        env: {
+          ...workerEnvironment(process.env), // not every setting of the user (UF-24)
           PYTHONPATH: BACKEND_DIR,
           PYTHONUNBUFFERED: '1',
           URBAN_FLOW_IPC_TOKEN: IPC_SESSION_TOKEN,
-        }),
+        },
       }
     );
   } catch (err) {
@@ -450,7 +420,7 @@ function startPythonWorker() {
       try {
         dialog.showErrorBox(
           'Urban Flow - Engine Startup Error',
-          `Failed to launch backend engine (${PYTHON_EXE}).\n\nError: ${err.message}\n\nPlease verify that Windows Security or Smart App Control is not blocking Python binaries.`
+          `Failed to launch backend engine (${PYTHON_EXE}).\n\nError: ${err.message}\n\nWindows may have blocked a file of this app. Keep your Windows protection on and install Urban Flow again from the official download.`
         );
       } catch (e) {}
     }
@@ -462,6 +432,8 @@ function startPythonWorker() {
     return;
   }
 
+  const worker = pythonProcess;
+  worker.stdin.on('error', (err) => log('Python worker input error:', err.message));
   const rl = readline.createInterface({
     input: pythonProcess.stdout,
     crlfDelay: Infinity,
@@ -500,12 +472,13 @@ function startPythonWorker() {
 
   pythonProcess.on('error', (err) => {
     log('Python process spawn error:', err);
-    if (workerReadyResolve) workerReadyResolve();
-    if (!isWorkerReady && dialog && typeof dialog.showErrorBox === 'function') {
+    const neverReady = !isWorkerReady;
+    workerEnded(worker);
+    if (neverReady && dialog && typeof dialog.showErrorBox === 'function') {
       try {
         dialog.showErrorBox(
           'Urban Flow - Engine Startup Error',
-          `Failed to initialize backend engine (${PYTHON_EXE}).\n\nError: ${err.message}\n\nPlease check Windows Security / Smart App Control settings.`
+          `Failed to initialize backend engine (${PYTHON_EXE}).\n\nError: ${err.message}\n\nWindows may have blocked a file of this app. Keep your Windows protection on and install Urban Flow again from the official download.`
         );
       } catch (e) {}
     }
@@ -513,21 +486,22 @@ function startPythonWorker() {
 
   pythonProcess.on('exit', (code, signal) => {
     log(`Python process exited with code ${code}, signal ${signal}`);
-    if (workerReadyResolve) workerReadyResolve();
-    for (const [id, { reject }] of pendingRequests.entries()) {
-      reject(new Error('Python worker terminated unexpectedly.'));
-    }
-    pendingRequests.clear();
+    workerEnded(worker);
   });
 }
 
-function sendIpcRequest(action, data = {}, timeoutMs = 30000, scope = null) {
+function sendIpcRequest(action, data = {}, timeoutMs = 30000) {
+  const reqScope = Object.hasOwn(ACTION_SCOPES, action) ? ACTION_SCOPES[action] : null;
+  if (!reqScope) return Promise.reject(new Error('Unknown action.'));
+  restartWorkerIfNeeded();
+  // No worker and no new start allowed: say so now instead of after a minute.
+  if (!pythonProcess) return Promise.reject(new Error('Python worker is not running.'));
   return new Promise((resolve, reject) => {
     const readyCheck = isWorkerReady
       ? Promise.resolve()
       : Promise.race([
           workerReadyPromise,
-          new Promise((_, r) => setTimeout(() => r(new Error('Timed out waiting for Python worker to initialize.')), 15000)),
+          new Promise((_, r) => setTimeout(() => r(new Error('Timed out waiting for Python worker to initialize.')), 60000)),
         ]);
 
     readyCheck
@@ -536,7 +510,7 @@ function sendIpcRequest(action, data = {}, timeoutMs = 30000, scope = null) {
           return reject(new Error('Python worker is not running.'));
         }
 
-        const reqScope = scope || ACTION_SCOPES[action] || 'read';
+        if (pendingRequests.size >= MAX_PENDING_REQUESTS) return reject(new Error('Too many requests. Please wait a moment.'));
         const reqId = crypto.randomUUID();
         const timer = setTimeout(() => {
           if (pendingRequests.has(reqId)) {
@@ -577,446 +551,191 @@ function sendIpcRequest(action, data = {}, timeoutMs = 30000, scope = null) {
   });
 }
 
-// Explicit Action Allowlist for IPC Worker Invocations (R2 & SEC-RES-05)
-const ALLOWED_IPC_ACTIONS = new Set([
-  'health',
-  'copyright',
-  'directions',
-  'simulate',
-  'calculate-signal-plan',
-  'signal-plan',
-  'analyse-image',
-  'analyse-video',
-  'analyse-multi-video',
-  'get-report',
-  'update-cycle',
-  'update-counts',
-  'cancel',
-]);
+/** Runs one operation of the contract. The input must already have passed checkInput. */
+function runOperation(operation, input) {
+  return sendIpcRequest(operation.action, input, operation.timeoutMs);
+}
 
-// Secure IPC handlers for ContextBridge Preload (R2 & U-02: Scoped authorization enforced)
-if (ipcMain) {
-  ipcMain.handle('worker-request', async (event, payload) => {
-    const origin = event.senderFrame ? event.senderFrame.url : '';
-    if (origin && !isAllowedOrigin(origin)) {
-      log('Rejected IPC invocation from unauthorized origin:', origin);
-      throw new Error('Unauthorized IPC sender origin');
-    }
-    const { action, data } = payload || {};
-    if (!action || typeof action !== 'string' || !ALLOWED_IPC_ACTIONS.has(action)) {
-      log('Rejected unapproved IPC action:', action);
-      throw new Error('Forbidden or invalid IPC action: ' + action);
-    }
-    const requiredScope = ACTION_SCOPES[action];
-    if (!requiredScope) {
-      log('Rejected IPC action without mapped scope:', action);
-      throw new Error('Forbidden or invalid IPC action scope: ' + action);
-    }
-    // Limit payload serialization size to 5 MB
-    if (data && JSON.stringify(data).length > 5 * 1024 * 1024) {
-      throw new Error('IPC request payload exceeds maximum limit of 5 MB.');
-    }
-    // Whole-clip video tracking takes longer than single-frame analysis did.
-    const actionTimeout = action === 'analyse-multi-video'
-      ? 600000
-      : action === 'analyse-video'
-        ? 330000
-        : action.startsWith('analyse') ? 180000 : (action === 'simulate' ? 60000 : 30000);
-    return sendIpcRequest(action, data || {}, actionTimeout, requiredScope);
+// One narrow channel per operation for the preload script (UF-02)
+registerOperations({ ipcMain, getMainWindow: () => mainWindow, run: runOperation, safeMessage: sanitizeErrorMessage, log });
+
+// --- API of the page: app://urbanflow/api/... (UF-02: same operations and checks as the preload channels) ---
+const API_ROUTES = [
+  { method: 'GET', path: /^\/api\/health$/, operation: OPERATIONS['get-health'] },
+  { method: 'GET', path: /^\/api\/copyright$/, operation: OPERATIONS['get-copyright'] },
+  { method: 'GET', path: /^\/api\/directions$/, operation: OPERATIONS['get-directions'] },
+  { method: 'GET', path: /^\/api\/reports\/([a-zA-Z0-9]+)$/, operation: OPERATIONS['get-report'] },
+  { method: 'POST', path: /^\/api\/simulate$/, operation: OPERATIONS.simulate },
+  { method: 'POST', path: /^\/api\/calculate-signal-plan$/, operation: OPERATIONS['calculate-signal-plan'] },
+  { method: 'PUT', path: /^\/api\/reports\/([a-zA-Z0-9]+)\/cycle$/, operation: OPERATIONS['update-report-cycle'] },
+  { method: 'PUT', path: /^\/api\/reports\/([a-zA-Z0-9]+)\/counts$/, operation: OPERATIONS['update-report-counts'] },
+  { method: 'POST', path: /^\/api\/vit\/control$/, operation: VIT_CONTROL },
+  { method: 'GET', path: /^\/api\/camera-zones$/, operation: CAMERA_ZONES },
+  { method: 'PUT', path: /^\/api\/camera-zones\/([A-Za-z]+)$/, operation: SAVE_CAMERA_ZONE, param: 'direction' },
+];
+
+/** The request with a body that stops with an error after maxBytes. */
+function limitBody(req, maxBytes) {
+  let total = 0;
+  const limiter = new TransformStream({
+    transform(chunk, controller) {
+      total += chunk.byteLength;
+      if (total > maxBytes) controller.error(new UploadError('Request is too large.', 413));
+      else controller.enqueue(chunk);
+    },
   });
+  return new Response(req.body ? req.body.pipeThrough(limiter) : null, {
+    headers: { 'content-type': req.headers.get('content-type') || '' },
+  });
+}
+
+async function readJson(req) {
+  try {
+    return await limitBody(req, MAX_JSON_BYTES).json();
+  } catch (err) {
+    if (err instanceof UploadError) throw err;
+    throw new ContractError('Malformed JSON in request body.');
+  }
+}
+
+async function readForm(req, maxBytes) {
+  try {
+    return await limitBody(req, maxBytes).formData();
+  } catch (err) {
+    if (err instanceof UploadError) throw err;
+    throw new ContractError('Malformed multipart form-data in upload request.');
+  }
+}
+
+const isUploadedFile = (value) => Boolean(value) && typeof value !== 'string' && Boolean(value.name);
+
+/** Saves the uploads, has them analysed and removes them again. The page never names a path. */
+async function analyseUpload(req, pathname) {
+  const defaults = { junction_name: null, green_budget: 120, yellow_seconds: 3, all_red_seconds: 0 };
+  const staged = [];
+  try {
+    if (pathname === '/api/analyse-multi-video') {
+      const form = await readForm(req, 4 * MAX_VIDEO_UPLOAD_SIZE + FORM_OVERHEAD);
+      const settings = checkFormSettings(MULTI_VIDEO_SETTINGS, form, { ...defaults, sample_fps: 2 });
+      const videos = {};
+      for (const side of ['north', 'south', 'east', 'west']) {
+        const file = form.get(`${side}_file`) || form.get(side);
+        if (!isUploadedFile(file)) continue;
+        videos[side] = await stageUpload(UPLOAD_DIR, file, {
+          extensions: VIDEO_EXTS, maxBytes: MAX_VIDEO_UPLOAD_SIZE, label: ` for ${side}`, log,
+        });
+        staged.push(videos[side]);
+      }
+      if (staged.length === 0) throw new ContractError('At least one directional video must be uploaded.');
+      return await sendIpcRequest('analyse-multi-video', { videos, ...settings }, 600000);
+    }
+
+    const isVideo = pathname === '/api/analyse-video';
+    const form = await readForm(req, MAX_UPLOAD_SIZE + FORM_OVERHEAD);
+    const settings = checkFormSettings(UPLOAD_SETTINGS, form, defaults);
+    const file = form.get('file');
+    if (!isUploadedFile(file)) throw new ContractError('No file uploaded.');
+    staged.push(await stageUpload(UPLOAD_DIR, file, {
+      extensions: isVideo ? VIDEO_EXTS : IMAGE_EXTS, maxBytes: MAX_UPLOAD_SIZE, log,
+    }));
+    // Whole-clip video tracking takes longer than single-frame analysis did.
+    return await sendIpcRequest(isVideo ? 'analyse-video' : 'analyse-image', { file_path: staged[0], ...settings }, isVideo ? 330000 : 180000);
+  } finally {
+    staged.forEach(removeFile); // the engine has made its own copy by now
+  }
+}
+
+/** A picture of a junction camera. The engine checks the fields and reads the picture from a temporary file. */
+async function cameraPicture(req, pathname) {
+  const form = await readForm(req, MAX_CAMERA_PICTURE_SIZE + FORM_OVERHEAD);
+  const isCheck = pathname === '/api/vit/camera-check';
+  const data = {};
+  for (const key of isCheck ? ['session', 'camera', 'frame_time'] : ['zone']) {
+    const value = form.get(key);
+    if (typeof value === 'string' && value.length <= 2000) data[key] = value;
+  }
+  const file = form.get('file');
+  if (!isUploadedFile(file) && !isCheck) throw new ContractError('No file uploaded.');
+  try {
+    if (isUploadedFile(file)) {
+      data.file_path = await stageUpload(UPLOAD_DIR, file, { extensions: IMAGE_EXTS, maxBytes: MAX_CAMERA_PICTURE_SIZE, log });
+    }
+    return await sendIpcRequest(isCheck ? 'camera-check' : 'camera-count', data, isCheck ? 20000 : 90000);
+  } finally {
+    if (data.file_path) removeFile(data.file_path);
+  }
+}
+
+/** Answers one API request, or returns null when there is no such route. */
+async function handleApi(req, pathname) {
+  if (req.method === 'POST' && ['/api/analyse-image', '/api/analyse-video', '/api/analyse-multi-video'].includes(pathname)) {
+    return analyseUpload(req, pathname);
+  }
+  if (req.method === 'POST' && ['/api/vit/camera-check', '/api/vit/camera-count'].includes(pathname)) {
+    return cameraPicture(req, pathname);
+  }
+  for (const { method, path: pattern, operation, param = 'report_id' } of API_ROUTES) {
+    const match = req.method === method && pathname.match(pattern);
+    if (!match) continue;
+    const input = method === 'GET' ? {} : await readJson(req);
+    if (match[1]) {
+      if (Object.prototype.toString.call(input) !== '[object Object]') throw new ContractError('Invalid request: an object is required.');
+      input[param] = match[1]; // the address decides which report or camera, not the body
+    }
+    return runOperation(operation, checkInput(operation.input, input));
+  }
+  return null;
 }
 
 // --- Custom app:// Protocol Handler (Zero Network Ports) ---
 function registerProtocolHandler() {
   protocol.handle('app', async (req) => {
     try {
-      const parsedUrl = new URL(req.url);
-      if (parsedUrl.hostname !== 'urbanflow') {
-        log('Rejected unauthorized app host:', parsedUrl.hostname);
+      if (!isAllowedOrigin(req.url)) { // scheme, host, port and no user name (UF-15)
+        log('Rejected unauthorized app address');
         return createErrorResponse('Forbidden Host: unauthorized host origin.', 403);
       }
-      let rawPathname = parsedUrl.pathname;
+      const rawPathname = new URL(req.url).pathname;
       log(`[app://] ${req.method} ${rawPathname}`);
 
-      // 1. API: /api/health
-      if (rawPathname === '/api/health') {
-        try {
-          const result = await sendIpcRequest('health', {}, 30000, 'read');
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (err) {
-          return createErrorResponse(err.message || 'Failed to check system health.', mapExceptionToStatus(err));
-        }
-      }
-
-      // 1a. API: /api/copyright
-      if (rawPathname === '/api/copyright') {
-        try {
-          const result = await sendIpcRequest('copyright', {}, 30000, 'read');
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (err) {
-          return createErrorResponse(err.message || 'Failed to verify copyright status.', mapExceptionToStatus(err));
-        }
-      }
-
-      // 1b. API: /api/directions
-      if (rawPathname === '/api/directions') {
-        try {
-          const result = await sendIpcRequest('directions', {}, 30000, 'read');
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (err) {
-          return createErrorResponse(err.message || 'Failed to retrieve approach directions.', mapExceptionToStatus(err));
-        }
-      }
-
-      // 2. API: /api/simulate
-      if (rawPathname === '/api/simulate' && req.method === 'POST') {
-        let body;
-        try {
-          body = await req.json();
-        } catch {
-          return createErrorResponse('Malformed JSON in request body.', 400);
-        }
-        try {
-          const result = await sendIpcRequest('simulate', body || {}, 30000, 'reports:write');
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (err) {
-          return createErrorResponse(err.message || 'Simulation execution failed.', mapExceptionToStatus(err));
-        }
-      }
-
-      // 3. API: /api/calculate-signal-plan
-      if (rawPathname === '/api/calculate-signal-plan' && req.method === 'POST') {
-        let body;
-        try {
-          body = await req.json();
-        } catch {
-          return createErrorResponse('Malformed JSON in request body.', 400);
-        }
-        try {
-          const result = await sendIpcRequest('calculate-signal-plan', body || {}, 30000, 'reports:write');
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (err) {
-          return createErrorResponse(err.message || 'Signal plan calculation failed.', mapExceptionToStatus(err));
-        }
-      }
-
-      // 4. API: /api/reports/:id
-      const reportMatch = rawPathname.match(/^\/api\/reports\/([a-zA-Z0-9]+)$/);
-      if (reportMatch) {
-        const reportId = reportMatch[1];
-        if (!reportId || reportId.trim().length === 0) {
-          return createErrorResponse('Missing required parameter: report_id.', 400);
-        }
-        try {
-          const result = await sendIpcRequest('get-report', { report_id: reportId }, 30000, 'read');
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (err) {
-          return createErrorResponse(err.message || 'Failed to retrieve signal plan report.', mapExceptionToStatus(err));
-        }
-      }
-
-      // 5. API: /api/reports/:id/cycle
-      const cycleMatch = rawPathname.match(/^\/api\/reports\/([a-zA-Z0-9]+)\/cycle$/);
-      if (cycleMatch && req.method === 'PUT') {
-        const reportId = cycleMatch[1];
-        let body;
-        try {
-          body = await req.json();
-        } catch {
-          return createErrorResponse('Malformed JSON in request body.', 400);
-        }
-        try {
-          const result = await sendIpcRequest('update-cycle', { report_id: reportId, ...(body || {}) }, 30000, 'reports:write');
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (err) {
-          return createErrorResponse(err.message || 'Failed to update cycle timing budget.', mapExceptionToStatus(err));
-        }
-      }
-
-      // 6. API: /api/reports/:id/counts
-      const countsMatch = rawPathname.match(/^\/api\/reports\/([a-zA-Z0-9]+)\/counts$/);
-      if (countsMatch && req.method === 'PUT') {
-        const reportId = countsMatch[1];
-        let body;
-        try {
-          body = await req.json();
-        } catch {
-          return createErrorResponse('Malformed JSON in request body.', 400);
-        }
-        try {
-          const result = await sendIpcRequest('update-counts', { report_id: reportId, ...(body || {}) }, 30000, 'reports:write');
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (err) {
-          return createErrorResponse(err.message || 'Failed to update vehicle counts.', mapExceptionToStatus(err));
-        }
-      }
-
-      // 7. API: /api/analyse-image and /api/analyse-video (multipart/form-data upload)
-      if (rawPathname === '/api/analyse-image' || rawPathname === '/api/analyse-video') {
-        const isVideo = rawPathname === '/api/analyse-video';
-        let formData;
-        try {
-          formData = await req.formData();
-        } catch {
-          return createErrorResponse('Malformed multipart form-data in upload request.', 400);
-        }
-        const file = formData.get('file');
-        if (!file || typeof file === 'string') {
-          return createErrorResponse('No file uploaded.', 400);
-        }
-
-        // Enforce 100 MB max size before reading into memory (Finding 4, 12)
-        if (file.size > MAX_UPLOAD_SIZE) {
-          return createErrorResponse('Upload exceeds 100 MB limit.', 413);
-        }
-
-        // Strict extension validation
-        const ext = path.extname(file.name || '').toLowerCase();
-        const expectedExts = isVideo ? new Set(['.mp4', '.avi']) : new Set(['.jpg', '.jpeg', '.png']);
-        if (!expectedExts.has(ext)) {
-          return createErrorResponse(`Unsupported file type '${ext}'. Allowed: ${Array.from(expectedExts).join(', ')}`, 400);
-        }
-
-        const tempName = `${crypto.randomUUID()}${ext}`;
-        const tempPath = path.join(UPLOAD_DIR, tempName);
-        const writeStream = fs.createWriteStream(tempPath);
-        const reader = file.stream().getReader();
-
-        let totalBytes = 0;
-        let headerChunk = null;
-        let streamFailed = false;
-        let streamError = null;
-
-        writeStream.on('error', (err) => {
-          streamError = streamError || err;
-          streamFailed = true;
-        });
-
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            const buf = Buffer.from(value);
-            if (!headerChunk) {
-              headerChunk = buf;
-              if (!verifyMagicBytes(headerChunk, ext)) {
-                streamFailed = true;
-                break;
-              }
-            }
-            totalBytes += buf.length;
-            if (totalBytes > MAX_UPLOAD_SIZE) {
-              streamFailed = true;
-              break;
-            }
-            await writeChunkWithBackpressure(writeStream, buf);
-          }
-
-          if (streamFailed) {
-            try { await reader.cancel(); } catch (e) {}
-            writeStream.destroy();
-          } else {
-            await new Promise((res, rej) => {
-              writeStream.end((err) => (err ? rej(err) : res()));
-            });
-          }
-        } catch (streamErr) {
-          streamFailed = true;
-          streamError = streamErr;
-          try { await reader.cancel(); } catch (e) {}
-          if (!writeStream.destroyed) {
-            writeStream.destroy(streamErr);
-          }
-        }
-
-        if (streamFailed || !headerChunk || !verifyMagicBytes(headerChunk, ext)) {
-          try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (e) {}
-          if (totalBytes > MAX_UPLOAD_SIZE) {
-            return createErrorResponse('Upload exceeds 100 MB limit.', 413);
-          }
-          if (streamError) {
-            log('Upload stream error:', streamError.message || streamError);
-          }
-          return createErrorResponse(`File content does not match expected format for ${ext}.`, 400);
-        }
-
-        try {
-          const result = await sendIpcRequest(isVideo ? 'analyse-video' : 'analyse-image', {
-            file_path: tempPath,
-            junction_name: (formData.get('junction_name') || '').trim() || null,
-            green_budget: Math.max(40, Math.min(600, Number(formData.get('green_budget')) || 120)),
-            yellow_seconds: Math.max(1, Math.min(10, Number(formData.get('yellow_seconds')) || 3)),
-            all_red_seconds: Math.max(0, Math.min(10, Number(formData.get('all_red_seconds')) || 0)),
-          }, isVideo ? 330000 : 30000, 'inference:write'); // whole-clip video tracking needs more than the old single-frame 60 s
-
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (ipcErr) {
-          return createErrorResponse(ipcErr.message || 'Analysis processing failed.', mapExceptionToStatus(ipcErr));
-        } finally {
-          // Clean up temporary upload staging file now that Python worker has copied it to its managed destination
-          try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (e) {}
-        }
-      }
-
-      // 7b. API: /api/analyse-multi-video (directional 4-video upload)
-      if (rawPathname === '/api/analyse-multi-video') {
-        const MAX_VIDEO_UPLOAD_SIZE = 150 * 1024 * 1024; // 150 MB per video upload
-        let formData;
-        try {
-          formData = await req.formData();
-        } catch {
-          return createErrorResponse('Malformed multipart form-data in upload request.', 400);
-        }
-        const directions = ['north', 'south', 'east', 'west'];
-        const savedPaths = {};
-        const createdFiles = [];
-
-        try {
-          for (const dir of directions) {
-            const file = formData.get(`${dir}_file`) || formData.get(dir);
-            if (!file || typeof file === 'string' || !file.name) continue;
-
-            if (file.size > MAX_VIDEO_UPLOAD_SIZE) {
-              return createErrorResponse(`Video for ${dir} exceeds 150 MB limit.`, 413);
-            }
-
-            const ext = path.extname(file.name || '').toLowerCase();
-            const allowedExts = new Set(['.mp4', '.avi']);
-            if (!allowedExts.has(ext)) {
-              return createErrorResponse(`Unsupported video format '${ext}' for ${dir}. Allowed: .mp4, .avi`, 400);
-            }
-
-            const tempName = `${crypto.randomUUID()}${ext}`;
-            const tempPath = path.join(UPLOAD_DIR, tempName);
-            const writeStream = fs.createWriteStream(tempPath);
-            const reader = file.stream().getReader();
-
-            let totalBytes = 0;
-            let headerChunk = null;
-            let streamFailed = false;
-            let streamError = null;
-
-            writeStream.on('error', (err) => {
-              streamError = streamError || err;
-              streamFailed = true;
-            });
-
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                const buf = Buffer.from(value);
-                if (!headerChunk) {
-                  headerChunk = buf;
-                  if (!verifyMagicBytes(headerChunk, ext)) {
-                    streamFailed = true;
-                    break;
-                  }
-                }
-                totalBytes += buf.length;
-                if (totalBytes > MAX_VIDEO_UPLOAD_SIZE) {
-                  streamFailed = true;
-                  break;
-                }
-                await writeChunkWithBackpressure(writeStream, buf);
-              }
-
-              if (streamFailed) {
-                try { await reader.cancel(); } catch (e) {}
-                writeStream.destroy();
-              } else {
-                await new Promise((res, rej) => {
-                  writeStream.end((err) => (err ? rej(err) : res()));
-                });
-              }
-            } catch (err) {
-              streamFailed = true;
-              streamError = err;
-              try { await reader.cancel(); } catch (e) {}
-              if (!writeStream.destroyed) {
-                writeStream.destroy(err);
-              }
-            }
-
-            if (streamFailed || !headerChunk || !verifyMagicBytes(headerChunk, ext)) {
-              try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (e) {}
-              if (totalBytes > MAX_VIDEO_UPLOAD_SIZE) {
-                return createErrorResponse(`Video for ${dir} exceeds 150 MB limit.`, 413);
-              }
-              if (streamError) {
-                log(`Upload stream error for ${dir}:`, streamError.message || streamError);
-              }
-              return createErrorResponse(`File content for ${dir} does not match expected format for ${ext}.`, 400);
-            }
-
-            savedPaths[dir] = tempPath;
-            createdFiles.push(tempPath);
-          }
-
-          if (Object.keys(savedPaths).length === 0) {
-            return createErrorResponse('At least one directional video must be uploaded.', 400);
-          }
-
-          const result = await sendIpcRequest('analyse-multi-video', {
-            videos: savedPaths,
-            junction_name: (formData.get('junction_name') || '').trim() || null,
-            green_budget: Math.max(40, Math.min(600, Number(formData.get('green_budget')) || 120)),
-            yellow_seconds: Math.max(1, Math.min(10, Number(formData.get('yellow_seconds')) || 3)),
-            all_red_seconds: Math.max(0, Math.min(10, Number(formData.get('all_red_seconds')) || 0)),
-            sample_fps: Math.max(0.5, Math.min(10, Number(formData.get('sample_fps')) || 2)),
-          }, 180000, 'inference:write');
-
-          return new Response(JSON.stringify(result), {
-            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
-          });
-        } catch (ipcErr) {
-          return createErrorResponse(ipcErr.message || 'Multi-video analysis failed.', mapExceptionToStatus(ipcErr));
-        } finally {
-          // Clean up directional upload staging files now that Python worker has copied them to its managed destination
-          for (const f of createdFiles) {
-            try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (e) {}
-          }
-        }
-      }
-
-      // Catch-all for undefined /api routes (Requirement 4 & Test 11)
       if (rawPathname.startsWith('/api/')) {
-        return createErrorResponse(`API route not found: ${req.method} ${rawPathname}`, 404);
+        try {
+          const result = await handleApi(req, rawPathname);
+          if (result === null) {
+            return createErrorResponse(`API route not found: ${req.method} ${rawPathname}`, 404);
+          }
+          return new Response(JSON.stringify(result), {
+            headers: applySecurityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+          });
+        } catch (err) {
+          log('API request failed:', err && err.message);
+          const status = err instanceof ContractError ? 400 : err instanceof UploadError ? err.status : mapExceptionToStatus(err);
+          return createErrorResponse(err && err.message, status);
+        }
       }
 
-      // 8. Static uploaded media files (/uploads/...) with traversal & XSS protection (Finding 2 & 4)
+      // Files and the page can only be read
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return createErrorResponse('This address can only be read.', 405, { allow: 'GET, HEAD' });
+      }
+
+      if (rawPathname.startsWith(VIT_SIM_PATH)) return vitSimResponse(rawPathname);
+
+      // Static uploaded media files (/uploads/...) with traversal & XSS protection (Finding 2 & 4)
       if (rawPathname.startsWith('/uploads/')) {
         const uploadSubPath = rawPathname.substring('/uploads'.length);
-        const safeFilePath = resolveContainedPath(UPLOAD_DIR, uploadSubPath, ALLOWED_UPLOAD_EXTS);
-        if (safeFilePath && fs.existsSync(safeFilePath) && fs.statSync(safeFilePath).isFile()) {
-          const ext = path.extname(safeFilePath).toLowerCase();
-          const contentType = mimeTypes[ext] || 'application/octet-stream';
-          const fileData = fs.readFileSync(safeFilePath);
-          return new Response(fileData, {
+        const file = readApprovedMedia(UPLOAD_DIR, uploadSubPath, ALLOWED_UPLOAD_EXTS, req.headers.get('range'));
+        if (file) {
+          return new Response(req.method === 'HEAD' ? null : file.body, {
+            status: file.status,
             headers: {
-              'content-type': contentType,
-              'content-disposition': `inline; filename="${path.basename(safeFilePath)}"`,
+              ...file.headers,
+              'content-type': mimeTypes[file.ext] || 'application/octet-stream',
+              'content-disposition': `inline; filename="${file.name.replace(/[^\w.-]/g, '_')}"`,
               'x-content-type-options': 'nosniff',
               'content-security-policy': "default-src 'none'; sandbox",
-              'cache-control': 'public, max-age=31536000, immutable',
+              // Private media: a kept copy would stay after the picture was deleted (UF-20)
+              'cache-control': 'private, no-store',
             },
           });
         }
@@ -1026,34 +745,33 @@ function registerProtocolHandler() {
         });
       }
 
-      // 9. Static frontend assets from dist/client with strict traversal protection (Finding 2)
+      // Static frontend assets from dist/client with strict traversal protection (Finding 2)
       if (rawPathname !== '/' && rawPathname !== '' && rawPathname !== '/index.html') {
-        const safeAssetPath = resolveContainedPath(CLIENT_DIR, rawPathname, ALLOWED_CLIENT_EXTS);
-        if (safeAssetPath && fs.existsSync(safeAssetPath) && fs.statSync(safeAssetPath).isFile()) {
-          const ext = path.extname(safeAssetPath).toLowerCase();
-          const contentType = mimeTypes[ext] || 'application/octet-stream';
-          const fileData = fs.readFileSync(safeAssetPath);
-          return new Response(fileData, {
+        const file = readApprovedFile(CLIENT_DIR, rawPathname, ALLOWED_CLIENT_EXTS);
+        if (file) {
+          return new Response(file.data, {
             headers: applySecurityHeaders({
-              'content-type': contentType,
+              'content-type': mimeTypes[file.ext] || 'application/octet-stream',
               'cache-control': 'public, max-age=31536000, immutable',
             }),
           });
-        } else if (rawPathname.includes('..') || rawPathname.includes('%2e%2e') || rawPathname.includes('%252e')) {
-          // Traversal attempt explicitly blocked
-          return new Response('Forbidden', {
-            status: 403,
+        }
+        // Only an address of a page may show the page. Everything else is a refused or missing file (UF-15)
+        if (!/^\/[\w/-]*$/.test(rawPathname)) {
+          return new Response('Not Found', {
+            status: 404,
             headers: applySecurityHeaders({ 'content-type': 'text/plain' })
           });
         }
       }
 
-      // 10. Fallback: serve index.html (SPA entry)
+      // Fallback: serve index.html (SPA entry)
       if (fs.existsSync(INDEX_HTML)) {
         const html = fs.readFileSync(INDEX_HTML, 'utf-8');
         return new Response(html, {
           headers: applySecurityHeaders({
             'content-type': 'text/html; charset=utf-8',
+            'content-security-policy': pagePolicy(html),
             'cache-control': 'no-cache',
           }),
         });
@@ -1067,6 +785,45 @@ function registerProtocolHandler() {
       log('[Protocol Error]', err);
       return createErrorResponse(err.message || 'Internal Server Error', mapExceptionToStatus(err));
     }
+  });
+}
+
+/** Navigation rules for every window (Finding 9, UF-02): stay in the app, ask before opening other sites. */
+function lockNavigation(contents) {
+  const openOutside = (url) => {
+    const parentWindow = BrowserWindow.fromWebContents(contents) || mainWindow;
+    openExternalUrl(url, { parentWindow, logger: log }).catch((err) => {
+      log('Error in external URL handling:', err && err.message ? err.message : err);
+    });
+  };
+  contents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+    log('Blocked unauthorized webview attachment.');
+  });
+  contents.on('will-navigate', (event, url) => {
+    const isCampus = isAllowedOrigin(url) && new URL(url).pathname.startsWith(VIT_SIM_PATH);
+    if (isAllowedOrigin(url) && !isCampus) return;
+    event.preventDefault();
+    if (isCampus) return; // only shown in its frame
+    log('Prevented unauthorized navigation to:', url);
+    openOutside(url);
+  });
+  contents.on('will-frame-navigate', (details) => {
+    const parent = details.frame && details.frame.parent;
+    const inApp = Boolean(parent) && parent.parent === null && parent.origin === APP_ORIGIN;
+    if (details.isMainFrame || (inApp && isAllowedFrame(details.url))) return;
+    details.preventDefault();
+    log('Prevented unauthorized frame navigation.');
+  });
+  contents.on('will-redirect', (event, url) => {
+    if (isAllowedOrigin(url)) return;
+    event.preventDefault();
+    log('Prevented unauthorized redirect to:', url);
+  });
+  // Windows are never opened by a page; other sites go to the user's browser after validation.
+  contents.setWindowOpenHandler(({ url }) => {
+    openOutside(url);
+    return { action: 'deny' };
   });
 }
 
@@ -1162,9 +919,12 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      nodeIntegrationInWorker: false,
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
+      webviewTag: false,
       allowRunningInsecureContent: false,
       spellcheck: false,
       devTools: process.env.NODE_ENV === 'development',
@@ -1223,8 +983,9 @@ function createWindow() {
     }
   }, 4000);
 
-  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, url, isMainFrame) => {
     log(`mainWindow did-fail-load: ${errorCode} ${errorDescription}`);
+    if (!isMainFrame) return; // a frame that fails must not reload the app around it
     setTimeout(() => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.loadURL(appUrl);
@@ -1239,35 +1000,6 @@ function createWindow() {
         event.preventDefault();
       }
     }
-  });
-
-  // Navigation lock (Finding 9: Restrict navigation to approved origins)
-  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
-    if (!isAllowedOrigin(navigationUrl)) {
-      log('Prevented unauthorized navigation to:', navigationUrl);
-      event.preventDefault();
-      // Safely handle external URL opening with validation and confirmation
-      openExternalUrl(navigationUrl, { parentWindow: mainWindow, logger: log }).catch((err) => {
-        log('Error in will-navigate external URL handling:', err && err.message ? err.message : err);
-      });
-    }
-  });
-
-  mainWindow.webContents.on('will-redirect', (event, navigationUrl) => {
-    if (!isAllowedOrigin(navigationUrl)) {
-      log('Prevented unauthorized redirect to:', navigationUrl);
-      event.preventDefault();
-    }
-  });
-
-  // Restrict window opening (Finding 9 & Navigation Security)
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    // Validate external URL and prompt confirmation for untrusted domains before opening.
-    // Always deny renderer-created secondary windows to maintain single-window security model.
-    openExternalUrl(url, { parentWindow: mainWindow, logger: log }).catch((err) => {
-      log('Error in setWindowOpenHandler external URL handling:', err && err.message ? err.message : err);
-    });
-    return { action: 'deny' };
   });
 
   mainWindow.on('closed', () => {
@@ -1296,48 +1028,23 @@ function cleanupProcesses() {
 
 app.whenReady().then(async () => {
   log('app.whenReady() fired - initializing portless engine...');
-  createSplash();
+  // Security rules first: they must already hold for the first window and the first request (UF-02)
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    // The app's own page may fill the screen, for the campus simulation. Nothing else is allowed.
+    if (permission === 'fullscreen' && mainWindow && webContents === mainWindow.webContents && details.isMainFrame) return callback(true);
+    log('Blocked permission request for:', permission);
+    callback(false);
+  });
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  guardAppRequests(session.defaultSession, () => mainWindow, log);
+  app.on('web-contents-created', (event, contents) => lockNavigation(contents));
   registerProtocolHandler();
+  createSplash();
   startPythonWorker();
 
   const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 6000));
   await Promise.race([workerReadyPromise, timeoutPromise]).catch(() => {});
   createWindow();
-
-  // Prevent arbitrary webview attachment and enforce strict window opening policy
-  if (session && session.defaultSession) {
-    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-      log('Blocked permission request for:', permission);
-      callback(false);
-    });
-    session.defaultSession.setPermissionCheckHandler(() => false);
-  }
-
-  app.on('web-contents-created', (event, contents) => {
-    contents.on('will-attach-webview', (e) => {
-      e.preventDefault();
-      log('Blocked unauthorized webview attachment.');
-    });
-    contents.setWindowOpenHandler(({ url }) => {
-      const win = BrowserWindow.fromWebContents(contents) || mainWindow;
-      openExternalUrl(url, { parentWindow: win, logger: log }).catch(() => {});
-      return { action: 'deny' };
-    });
-    contents.on('will-navigate', (e, navUrl) => {
-      if (!isAllowedOrigin(navUrl)) {
-        e.preventDefault();
-        log('Blocked web-contents navigation to:', navUrl);
-        const win = BrowserWindow.fromWebContents(contents) || mainWindow;
-        openExternalUrl(navUrl, { parentWindow: win, logger: log }).catch(() => {});
-      }
-    });
-    contents.on('will-redirect', (e, redUrl) => {
-      if (!isAllowedOrigin(redUrl)) {
-        e.preventDefault();
-        log('Blocked web-contents redirect to:', redUrl);
-      }
-    });
-  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -1377,6 +1084,7 @@ if (typeof module !== 'undefined' && module.exports) {
     mapExceptionToStatus,
     createErrorResponse,
     applySecurityHeaders,
+    pagePolicy,
     isAllowedOrigin,
     resolveContainedPath,
     verifyMagicBytes,

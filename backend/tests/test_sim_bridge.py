@@ -164,6 +164,8 @@ class TestSimBridgeContractsAndClient(unittest.TestCase):
                     )
 
             def do_POST(self):
+                # Unread data makes Windows cut the connection, sometimes before the client has the answer
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 if not self._check_auth():
                     return
                 if self.path == "/api/v1/bridge/signal-decision" and server_state["conflict_active"]:

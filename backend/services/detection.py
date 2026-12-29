@@ -13,6 +13,8 @@ import math
 import os
 import sys
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -21,25 +23,32 @@ import numpy as np
 
 try:
     from security_config import (
+        InvalidMediaError,
         MAX_IMAGE_WIDTH,
         MAX_IMAGE_HEIGHT,
         MAX_IMAGE_PIXELS,
         OperationCancelledError,
+        model_file_locked,
         verify_model_integrity,
     )
 except ImportError:
     from backend.security_config import (
+        InvalidMediaError,
         MAX_IMAGE_WIDTH,
         MAX_IMAGE_HEIGHT,
         MAX_IMAGE_PIXELS,
         OperationCancelledError,
+        model_file_locked,
         verify_model_integrity,
     )
 
 logger = logging.getLogger("urban_flow.detection")
 
-# Real cameras and photos: the standard models. They find more on real photos than the simulation models.
+# Trained with 5,000 pictures of real Bengaluru cameras. On 260 others it found 87 % of the vehicles.
+INDIA_MODEL_FILE = "urbanflow_india.pt"
+# Real cameras and photos: the India model, then the standard models. They find more there than the simulation models.
 MODEL_FILES = (
+    INDIA_MODEL_FILE,
     "yolov8s.pt",
     "yolov8n.pt",
     "yolov8m.pt",
@@ -51,9 +60,15 @@ VIT_MODEL_FILE = "urbanflow_vit_weather.pt"
 VIT_CONFIDENCE = 0.15
 VIT_MAX_OVERLAP = 0.55
 VIT_MAX_ENCLOSED = 0.90
+# The settings with which the India model was measured. Its motorcycle boxes include the rider.
+INDIA_CONFIDENCE = 0.25
+INDIA_MAX_OVERLAP = 0.55
+INDIA_MAX_ENCLOSED = 0.90
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck"}
 # COCO class IDs: 0: person, 2: car, 3: motorcycle, 5: bus, 7: truck, 67: cell phone
 DETECTION_CLASS_IDS = [0, 2, 3, 5, 7, 67]
+VEHICLE_CLASS_NUMBERS = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+CHOSEN_MODEL_MISSING = "The model file chosen with YOLO_MODEL_PATH was not found. No other model is used instead."
 DIRECTIONS = ("North", "South", "East", "West")
 
 # Direction colors in BGR format matching the frontend UI theme
@@ -67,6 +82,7 @@ DIRECTION_COLORS_BGR = {
 _model = None
 _model_lock = threading.RLock()
 _inference_lock = threading.RLock()
+_model_user: tuple | None = None  # (lock, cancellation check, start) of the job that uses the model now
 _model_warmed_up = False
 _warmup_thread: threading.Thread | None = None
 
@@ -226,6 +242,54 @@ def get_inference_lock() -> threading.RLock:
     return _inference_lock
 
 
+@contextmanager
+def model_access(cancellation_check: Optional[Callable[[], bool]] = None, stopped: str = "The analysis was stopped."):
+    """
+    The model for one caller at a time. A stopped job does not wait any longer, and a job that waits for a hanging one
+    gets the new lock of recover_model() (UF-13).
+    """
+    global _model_user
+    while True:
+        lock = get_inference_lock()
+        got_it = lock.acquire(timeout=0.2)
+        if cancellation_check and cancellation_check():
+            if got_it:
+                lock.release()
+            raise OperationCancelledError(stopped)
+        if got_it and lock is get_inference_lock():
+            break
+        if got_it:
+            lock.release()
+    before, _model_user = _model_user, (lock, cancellation_check, time.monotonic())
+    try:
+        yield
+    finally:
+        if _model_user and _model_user[0] is lock:
+            _model_user = before
+        lock.release()
+
+
+def recover_model(min_seconds: float) -> bool:
+    """
+    If a stopped job still uses the model after this time, it hangs in there. Load the model again with a new lock, so
+    that other jobs can go on. The hanging thread keeps its old model and cannot disturb them.
+    """
+    global _inference_lock, _model_user
+    user = _model_user
+    if user is None or user[0] is not _inference_lock:
+        return False
+    _, stopped, since = user
+    if stopped is None or not stopped() or time.monotonic() - since < min_seconds:
+        return False
+    logger.error("A stopped analysis hangs while it uses the detection model. The model is loaded again.")
+    new_lock = threading.RLock()
+    model = _model
+    if isinstance(model, ThreadSafeYOLO):
+        model.replace(_load_model(), new_lock)
+    _inference_lock, _model_user = new_lock, None
+    return True
+
+
 class ThreadSafeYOLO:
     """
     Thread-safe synchronization wrapper around an Ultralytics YOLO model instance.
@@ -241,6 +305,10 @@ class ThreadSafeYOLO:
     @property
     def lock(self) -> threading.RLock:
         return self._lock
+
+    def replace(self, raw_model, lock: threading.RLock) -> None:
+        """Everybody who already has this object goes on with another model (see recover_model)."""
+        self._raw_model, self._lock = raw_model, lock
 
     def predict(self, *args, **kwargs):
         with self._lock:
@@ -275,16 +343,32 @@ def set_inference_priority():
 
 
 def _available_model_path() -> Path | None:
+    """The file that would be loaded now. A model chosen with YOLO_MODEL_PATH is never swapped for another one (CM-4)."""
     custom_path_env = os.getenv("YOLO_MODEL_PATH", "").strip()
     if custom_path_env:
         custom_path = Path(custom_path_env).resolve()
-        if custom_path.is_file():
-            return custom_path
+        return custom_path if custom_path.is_file() else None
     backend_dir = Path(__file__).resolve().parents[1]
     return next(
         (backend_dir / filename for filename in MODEL_FILES if (backend_dir / filename).is_file()),
         None,
     )
+
+
+def model_path_in_use(model=None) -> Path | None:
+    """The file this model (or the one in memory) was loaded from. The files on the disk can change later (CM-4)."""
+    loaded = getattr(_model if model is None else model, "ckpt_path", None)
+    return Path(loaded) if isinstance(loaded, str) and loaded else _available_model_path()
+
+
+_refused: tuple | None = None  # (path, size, time) of a model that failed its check, so that the status can say so
+
+
+def _file_version(path: Path) -> tuple | None:
+    try:
+        return (str(path), path.stat().st_size, path.stat().st_mtime_ns)
+    except OSError:
+        return None
 
 
 def get_detection_status() -> dict:
@@ -293,11 +377,11 @@ def get_detection_status() -> dict:
         for package in ("cv2", "ultralytics")
         if importlib.util.find_spec(package) is None
     ]
-    model_path = _available_model_path()
+    model_path = model_path_in_use()
     return {
         "computer_vision_ready": not missing_dependencies,
         "missing_dependencies": missing_dependencies,
-        "model_available": model_path is not None,
+        "model_available": model_path is not None and (_refused is None or _refused != _file_version(model_path)),
         "model_name": model_path.name if model_path else None,
         "pytorch_threads": get_pytorch_thread_config(),
     }
@@ -310,32 +394,57 @@ def _get_model():
             if not isinstance(_model, ThreadSafeYOLO):
                 _model = ThreadSafeYOLO(_model, _inference_lock)
             return _model
-        status = get_detection_status()
-        if status["missing_dependencies"]:
-            missing = ", ".join(status["missing_dependencies"])
-            raise ModelUnavailableError(
-                f"Image/video analysis needs missing Python packages: {missing}. "
-                "Run backend\\setup.ps1, then restart the backend."
-            )
-        model_path = _available_model_path()
-        if model_path is None:
-            raise ModelUnavailableError(
-                "Local YOLO weights were not found. "
-                "Download yolov8m.pt, yolov8s.pt, or yolov8n.pt and place it in the backend folder; follow README.md."
-            )
-        if not verify_model_integrity(model_path):
-            raise ModelUnavailableError(
-                f"Model integrity verification failed for '{model_path.name}'. "
-                "Untrusted or corrupt weights file detected. Standard models must match pinned hashes, "
-                "and custom models require CUSTOM_TRUSTED_MODEL_SHA256 or ALLOW_CUSTOM_UNPINNED_MODELS=true."
-            )
-        configure_pytorch_threads()
-        set_inference_priority()
-        from ultralytics import YOLO
-
-        raw_model = YOLO(str(model_path))
-        _model = ThreadSafeYOLO(raw_model, _inference_lock)
+        _model = ThreadSafeYOLO(_load_model(), _inference_lock)
         return _model
+
+
+def _load_model():
+    status = get_detection_status()
+    if status["missing_dependencies"]:
+        missing = ", ".join(status["missing_dependencies"])
+        raise ModelUnavailableError(
+            f"Image/video analysis needs missing Python packages: {missing}. "
+            "Run backend\\setup.ps1, then restart the backend."
+        )
+    model_path = _available_model_path()
+    if model_path is None and os.getenv("YOLO_MODEL_PATH", "").strip():
+        raise ModelUnavailableError(CHOSEN_MODEL_MISSING)
+    if model_path is None:
+        raise ModelUnavailableError(
+            "Local YOLO weights were not found. "
+            "Download yolov8m.pt, yolov8s.pt, or yolov8n.pt and place it in the backend folder; follow README.md."
+        )
+    try:
+        with model_file_locked(model_path):
+            return _load_verified_model(model_path)
+    except OSError as exc:
+        logger.error("Could not open the model '%s': %s", model_path.name, exc)
+        raise ModelUnavailableError(f"The model file '{model_path.name}' could not be opened.") from exc
+
+
+def _load_verified_model(model_path: Path):
+    global _refused
+    if not verify_model_integrity(model_path):
+        _refused = _file_version(model_path)
+        raise ModelUnavailableError(
+            f"Model integrity verification failed for '{model_path.name}'. "
+            "Untrusted or corrupt weights file detected. Standard models must match pinned hashes, "
+            "and custom models require CUSTOM_TRUSTED_MODEL_SHA256 or ALLOW_CUSTOM_UNPINNED_MODELS=true."
+        )
+    configure_pytorch_threads()
+    set_inference_priority()
+    try:
+        from ultralytics import YOLO
+    except ImportError as exc:  # installed, but a part of it such as PyTorch is missing or broken
+        raise ModelUnavailableError("The detection packages are incomplete. Run backend\\setup.ps1.") from exc
+
+    model = YOLO(str(model_path))
+    names = getattr(model, "names", None)
+    known = {n: names[n] for n in VEHICLE_CLASS_NUMBERS if n in names} if isinstance(names, dict) else None
+    if known is not None and (not known or any(VEHICLE_CLASS_NUMBERS[n] != name for n, name in known.items())):
+        # Counting picks the classes by number: another order would give wrong counts without any error.
+        raise ModelUnavailableError(f"The model '{model_path.name}' does not use the vehicle classes this app counts.")
+    return model
 
 
 def is_model_warmed_up() -> bool:
@@ -386,12 +495,17 @@ def warmup_model(async_mode: bool = True) -> bool:
 
     status = get_detection_status()
     if status["missing_dependencies"] or not status["model_available"]:
+        if not status["model_available"] and os.getenv("YOLO_MODEL_PATH", "").strip():
+            logger.error(CHOSEN_MODEL_MISSING)
         return False
 
     if not async_mode:
         return _do_warmup()
 
-    with _model_lock:
+    # The warm-up holds this lock while the model loads. Waiting here would block the web server.
+    if not _model_lock.acquire(blocking=False):
+        return True
+    try:
         if _model_warmed_up:
             return True
         if _warmup_thread is None or not _warmup_thread.is_alive():
@@ -401,6 +515,8 @@ def warmup_model(async_mode: bool = True) -> bool:
                 daemon=True,
             )
             _warmup_thread.start()
+    finally:
+        _model_lock.release()
     return True
 
 
@@ -429,9 +545,23 @@ def _intersection_over_union(first: list[int], second: list[int]) -> float:
     return intersection / union if union > 0 else 0.0
 
 
-def _uses_vit_model() -> bool:
-    path = _available_model_path()
+def _uses_vit_model(model=None) -> bool:
+    path = model_path_in_use(model)
     return path is not None and path.name == VIT_MODEL_FILE
+
+
+def _uses_india_model(model=None) -> bool:
+    path = model_path_in_use(model)
+    return path is not None and path.name == INDIA_MODEL_FILE
+
+
+def overlap_limits(model=None) -> tuple[float, float]:
+    """How much two boxes may overlap, and lie inside each other, and still be two vehicles."""
+    if _uses_vit_model(model):
+        return VIT_MAX_OVERLAP, VIT_MAX_ENCLOSED
+    if _uses_india_model(model):
+        return INDIA_MAX_OVERLAP, INDIA_MAX_ENCLOSED
+    return 0.40, 0.65
 
 
 def _is_duplicate_or_enclosed(
@@ -528,13 +658,16 @@ def _detect_candidates(
     model=None,
     cancellation_check: Optional[Callable[[], bool]] = None,
     imgsz: int = 1280,
+    junction_camera: bool = False,
 ) -> tuple[list[dict], int, bool]:
     """
     Run YOLO on one frame and apply the junction-layout filters.
 
     Returns (accepted_detections, pedestrians_seen, is_quad_grid). Shared by
     still-image analysis and by every sampled frame of single-video analysis so
-    both paths count vehicles with exactly the same rules.
+    both paths count vehicles with exactly the same rules. junction_camera means one
+    camera facing one approach: its own counting area decides what counts, not the
+    position rules made for whole-junction pictures.
     """
     if cancellation_check and cancellation_check():
         raise OperationCancelledError("Detection was cancelled before inference.")
@@ -542,8 +675,9 @@ def _detect_candidates(
     height, width = frame.shape[:2]
     if model is None:
         model = _get_model()
-    is_grid = _is_quad_cctv_grid(frame)
-    vit_model = _uses_vit_model()
+    is_grid = not junction_camera and _is_quad_cctv_grid(frame)
+    vit_model = _uses_vit_model(model)
+    india_model = _uses_india_model(model)
     candidates = []
     total_pedestrians = 0
 
@@ -553,14 +687,12 @@ def _detect_candidates(
     if is_grid:
         # 4-camera CCTV layout:
         # Full-frame inference with road ROI perspective filtering
-        with get_inference_lock():
-            if cancellation_check and cancellation_check():
-                raise OperationCancelledError("Detection was cancelled while acquiring inference lock.")
+        with model_access(cancellation_check, "Detection was cancelled while acquiring inference lock."):
             full_res = model.predict(
                 frame,
                 verbose=False,
                 classes=DETECTION_CLASS_IDS,
-                conf=VIT_CONFIDENCE if vit_model else 0.08,
+                conf=VIT_CONFIDENCE if vit_model else INDIA_CONFIDENCE if india_model else 0.08,
                 imgsz=imgsz,
             )[0]
 
@@ -610,8 +742,9 @@ def _detect_candidates(
             if rel_x < road_left or rel_x > road_right:
                 continue
 
-            # Suppress walking pedestrians misidentified as motorcycles/cars
-            if any(_intersection_over_union(coords, p) > 0.40 for p in people):
+            # Suppress walking pedestrians misidentified as motorcycles/cars. The India model puts the rider
+            # into the motorcycle's box, so there an overlap with a person is normal.
+            if not (india_model and label == "motorcycle") and any(_intersection_over_union(coords, p) > 0.40 for p in people):
                 continue
 
             direction = assign_direction(coords, width, height, is_quad=True)
@@ -629,14 +762,12 @@ def _detect_candidates(
         if cancellation_check and cancellation_check():
             raise OperationCancelledError("Detection was cancelled before aerial inference.")
 
-        with get_inference_lock():
-            if cancellation_check and cancellation_check():
-                raise OperationCancelledError("Detection was cancelled while acquiring inference lock.")
+        with model_access(cancellation_check, "Detection was cancelled while acquiring inference lock."):
             full_res = model.predict(
                 frame,
                 verbose=False,
                 classes=DETECTION_CLASS_IDS,
-                conf=VIT_CONFIDENCE if vit_model else 0.10,
+                conf=VIT_CONFIDENCE if vit_model else INDIA_CONFIDENCE if india_model else 0.10,
                 imgsz=imgsz,
             )[0]
 
@@ -669,7 +800,7 @@ def _detect_candidates(
             # filter out non-road areas: rooftop AC outdoor units and off-street parking stalls.
             # Direct orthogonal overhead intersection views (square 1:1 aspect ratio) remain completely untouched.
             is_perspective = (width / height) > 1.35
-            if vit_model:
+            if vit_model or junction_camera:
                 # Junction cameras: the position rules below were made for one overhead photo and
                 # would drop real vehicles here. Only skip vehicles too small to count reliably.
                 if bh < height / 36:
@@ -708,7 +839,7 @@ def _detect_candidates(
         raise OperationCancelledError("Detection was cancelled before duplicate suppression.")
 
     # Class-agnostic duplicate suppression
-    limits = (VIT_MAX_OVERLAP, VIT_MAX_ENCLOSED) if vit_model else (0.40, 0.65)
+    limits = overlap_limits(model)
     accepted: list[dict] = []
     for cand in sorted(candidates, key=lambda item: item["confidence"], reverse=True):
         if any(_is_duplicate_or_enclosed(cand["box"], prev["box"], *limits) for prev in accepted):
@@ -750,7 +881,7 @@ def _detect(
 
 
 def _model_label() -> str:
-    path = _available_model_path()
+    path = model_path_in_use()
     return Path(path).stem if path else "YOLO"
 
 
@@ -766,12 +897,12 @@ def analyse_image(
         raise OperationCancelledError("Image analysis was cancelled before reading image.")
     frame = cv2.imread(str(image_path))
     if frame is None:
-        raise ValueError("OpenCV could not read this image. Try a valid JPG or PNG file.")
+        raise InvalidMediaError("OpenCV could not read this image. Try a valid JPG or PNG file.")
     if cancellation_check and cancellation_check():
         raise OperationCancelledError("Image analysis was cancelled after reading image.")
     h, w = frame.shape[:2]
     if h > MAX_IMAGE_HEIGHT or w > MAX_IMAGE_WIDTH or (h * w) > MAX_IMAGE_PIXELS:
-        raise ValueError(f"Image dimensions ({w}x{h}) exceed safety limits.")
+        raise InvalidMediaError(f"Image dimensions ({w}x{h}) exceed safety limits.")
     annotated_filename = f"{image_path.stem}-annotated.jpg"
     result = _detect(frame, output_dir, annotated_filename, cancellation_check=cancellation_check)
     if cancellation_check and cancellation_check():

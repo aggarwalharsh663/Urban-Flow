@@ -17,11 +17,7 @@ const OUTPUT_PUBLIC = path.join(FRONTEND_DIR, '.output', 'public');
 const DIST_CLIENT = path.join(FRONTEND_DIR, 'dist', 'client');
 const SERVER_MJS = path.join(FRONTEND_DIR, '.output', 'server', 'index.mjs');
 
-// 1. Copy public assets from .output/public to dist/client
-fs.cpSync(OUTPUT_PUBLIC, DIST_CLIENT, { recursive: true });
-console.log('Copied .output/public -> dist/client');
-
-// 2. Render SSR HTML using server bundle
+// 1. Render SSR HTML using server bundle. An error page must never become the start page (UF-22).
 const serverUrl = 'file:///' + SERVER_MJS.replace(/\\/g, '/');
 const { default: server } = await import(serverUrl);
 
@@ -34,6 +30,14 @@ const env = {
 const req = new Request('http://localhost/');
 const res = await server.fetch(req, env);
 const html = await res.text();
+if (!res.ok) throw new Error(`The start page could not be made (status ${res.status})`);
+
+// 2. Copy public assets from .output/public to dist/client. The files of earlier builds go first: their names
+// contain a hash, so they would never be overwritten and old code would be shipped for ever.
+if (!fs.existsSync(path.join(OUTPUT_PUBLIC, 'assets'))) throw new Error('No new build in .output/public');
+fs.rmSync(path.join(DIST_CLIENT, 'assets'), { recursive: true, force: true });
+fs.cpSync(OUTPUT_PUBLIC, DIST_CLIENT, { recursive: true });
+console.log('Copied .output/public -> dist/client');
 
 const indexHtmlPath = path.join(DIST_CLIENT, 'index.html');
 fs.writeFileSync(indexHtmlPath, html, 'utf-8');

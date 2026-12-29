@@ -8,7 +8,9 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
-dist
+# The built page is part of the project: the backend serves it, and it must match its index.html
+dist/*
+!dist/client/
 dist-ssr
 .output
 .vinxi

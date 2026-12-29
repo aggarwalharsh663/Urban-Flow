@@ -28,9 +28,9 @@ When your local laptop is turned off, local processes and hardware ports cannot 
 │ GitHub Codespaces│       │  Always-On Cloud │        │  GitHub Actions  │
 │  (Cloud Dev IDE) │       │   Server / VPS   │        │   Cloud CI/CD    │
 ├──────────────────┤       ├──────────────────┤        ├──────────────────┤
-│ • Full VS Code   │       │ • 24/7 background│        │ • 350 Tests Auto │
-│ • Python & Node  │       │   video analysis │        │ • C# Windows EXE │
-│ • Ports 8000/3000│       │ • VS Code Tunnel │        │   compilation    │
+│ • Full VS Code   │       │ • Runs without   │        │ • Automatic tests│
+│ • Python & Node  │       │   your laptop    │        │ • C# Windows EXE │
+│ • Ports 8000/5174│       │ • VS Code Tunnel │        │   compilation    │
 │ • Zero install   │       │ • Oracle / AWS   │        │ • Zip packaging  │
 └──────────────────┘       └──────────────────┘        └──────────────────┘
 ```
@@ -43,34 +43,38 @@ When your local laptop is turned off, local processes and hardware ports cannot 
 
 ### Features Pre-Configured:
 - Pre-configured `.devcontainer/devcontainer.json` and `.devcontainer/post-create.sh`.
-- Automated installation of Python 3.11, Node.js 20, OpenCV system binaries (`libgl1`, `ffmpeg`), and PyTorch/Ultralytics dependencies.
-- Automatic port forwarding for **Port 8000** (Backend FastAPI API) and **Port 3000** (Frontend Vite web app).
-- Free 60 core-hours per month included with personal GitHub accounts.
+- Automated installation of Python 3.13, Node.js 20, OpenCV system binaries (`libgl1`, `ffmpeg`), PyTorch/Ultralytics and the test tools.
+- Automatic port forwarding for **Port 8000** (Backend FastAPI API) and **Port 5174** (Frontend Vite web app).
+- Personal GitHub accounts have a free monthly allowance; see GitHub's current prices.
 
 ### How to Launch (from any browser, phone, or tablet):
 1. Navigate to: `https://github.com/aggarwalharsh663/Urban-Flow`
 2. Click the green **Code** button -> select the **Codespaces** tab.
 3. Click **Create codespace on main**.
-4. In under 60 seconds, a full VS Code IDE runs directly in your web browser.
+4. A full VS Code IDE opens in your web browser. The first start takes longer, because PyTorch is installed.
 5. In the terminal, run tests:
    ```bash
    pytest backend/tests
    cd frontend && npm run test -- --run
    ```
 6. To run the backend and frontend simultaneously:
-   - Terminal 1: `python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000`
+   - Terminal 1: `python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000 --no-proxy-headers`
    - Terminal 2: `cd frontend && npm run dev`
-   - Codespaces will pop up a notification: *"Your application running on port 3000 is available at https://..."* — click to interact with the live UI in your browser!
+   - Terminal 3: `python backend/session_auth.py link --base http://127.0.0.1:5174` prints the sign-in address (valid 2 minutes, once).
+   - Open the codespace in **VS Code on a computer**. It forwards port 5174 to that computer, so the sign-in address works there.
+   - The `https://...app.github.dev` address of the browser version is a different host. The backend refuses it unless `ALLOWED_HOSTS` and `ALLOWED_ORIGINS` name it. This way has not been tested. Keep forwarded ports **private**.
 
 ---
 
-## 3. Method 2: Always-On Dedicated Cloud VPS (24/7 Autonomous Workers)
+## 3. Method 2: Always-On Dedicated Cloud VPS
 
-**Best for:** If you want a server running continuous YOLO traffic analysis or public API endpoints 24/7 even while you sleep.
+**Best for:** A development server that keeps running while your laptop is off.
+
+**Not for public use.** Urban Flow is made for one user on one computer. It has no user accounts and no HTTPS of its own, analyses only files that someone uploads, and has not been tested as a public service. Reach it through an SSH tunnel (step 5) and keep port 8000 closed in the firewall.
 
 ### Recommended Providers:
-- **Oracle Cloud Infrastructure (OCI) Always Free:** 4 ARM Ampere OCPUs, 24 GB RAM, 200 GB SSD (100% Free Forever).
-- **DigitalOcean / Hetzner / Linode / AWS EC2:** $4 to $10/month Linux instances.
+- **Oracle Cloud Infrastructure (OCI) Always Free:** ARM (Ampere) instances; see Oracle's current limits.
+- **DigitalOcean / Hetzner / Linode / AWS EC2:** small Linux instances; YOLO needs several GB of memory.
 
 ### Setup Steps:
 1. SSH into your cloud VM:
@@ -118,7 +122,7 @@ When your local laptop is turned off, local processes and hardware ports cannot 
    [Service]
    User=ubuntu
    WorkingDirectory=/home/ubuntu/Urban-Flow
-   ExecStart=/home/ubuntu/Urban-Flow/.venv/bin/python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
+   ExecStart=/home/ubuntu/Urban-Flow/.venv/bin/python3 -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000 --no-proxy-headers
    Restart=always
    RestartSec=5
 
@@ -131,6 +135,14 @@ When your local laptop is turned off, local processes and hardware ports cannot 
    sudo systemctl enable --now urbanflow
    ```
 
+5. Open it from your computer through SSH:
+   ```bash
+   ssh -L 8000:127.0.0.1:8000 ubuntu@<YOUR_SERVER_IP>
+   # then, on the server, in the Urban-Flow folder:
+   .venv/bin/python backend/session_auth.py link
+   ```
+   Open the printed address in the browser of your computer.
+
 ---
 
 ## 4. Method 3: Cloud Windows Build Engine (GitHub Actions)
@@ -142,16 +154,18 @@ When you modify code from GitHub Codespaces or your phone:
 2. Go to the **Actions** tab on GitHub: `https://github.com/aggarwalharsh663/Urban-Flow/actions`.
 3. Select **Build Windows Deliverables** -> click **Run workflow**.
 4. GitHub spins up a clean Microsoft Windows Server runner (`windows-latest`), compiles `launcher.cs`, `setup_form.cs`, and `updater.cs` using native `csc.exe`, packages the standalone zip, and creates the setup executable.
-5. Once completed (~3-4 minutes), download the fresh `Urban-Flow-Windows-Deliverables` artifact directly from GitHub onto any computer!
+5. Once completed, download the artifact from the run: `Urban-Flow-Windows-UNSIGNED-Development`, or `Urban-Flow-Windows-Signed-Release` for a production run. Do not give the unsigned one to customers (`SECURITY.md`, section 13).
 
 ---
 
 ## 5. Operating Standards & Security Policies
 
 - **Copyright Integrity:** Every created or edited file must carry Urban Flow's copyright header.
-- **Verification Rule:** Before merging or deploying changes, ensure the test suite is 100% green:
+- **Verification Rule:** Before merging or deploying changes, all tests must pass:
   ```bash
+  pip install -r backend/requirements-dev.txt
   pytest backend/tests
+  pytest simulator/tests
   npm run test --prefix frontend -- --run
-  node frontend/test/electron_security.test.mjs
+  cd frontend && node --test test/*.test.mjs
   ```

@@ -1,3 +1,10 @@
+# Urban Flow - Adaptive Traffic Signal System
+# Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+#
+# Original Author & Sole Intellectual Property Owner: Urban Flow
+# Any additions, modifications, or contributed files to this project automatically
+# and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+
 """Small modelling kit used by build_vehicles.py (runs inside Blender).
 Everything is modelled in simulation space: +x right, +y up, +z forward, metres, ground at y=0."""
 import bpy, bmesh, math, json, struct, random
@@ -130,7 +137,7 @@ def solidify_mesh(V, F, sub=0, cuts=(), name='tmp'):
     if sub: m = ob.modifiers.new('s', 'SUBSURF'); m.levels = m.render_levels = sub
     tmp = []
     for (x0, x1, y, z, r) in cuts:
-        cm = bpy.data.meshes.new('cut'); b2 = bmesh.new(); n = 28
+        cm = bpy.data.meshes.new('cut'); b2 = bmesh.new(); n = 40
         A = [b2.verts.new((x0, y + r * math.cos(k * 2 * PI / n), z + r * math.sin(k * 2 * PI / n))) for k in range(n)]
         B = [b2.verts.new((x1, y + r * math.cos(k * 2 * PI / n), z + r * math.sin(k * 2 * PI / n))) for k in range(n)]
         b2.faces.new(A); b2.faces.new(B[::-1])
@@ -146,7 +153,7 @@ def solidify_mesh(V, F, sub=0, cuts=(), name='tmp'):
 # ---------------------------------------------------------------- finishing
 def srgb(h): return ((h >> 16) & 255, (h >> 8) & 255, h & 255)
 
-def finish(kit, name, lo_ratio=.28, body_len=4.4, body_w=1.8, belt=1.0, keep=()):
+def finish(kit, name, lo_ratio=.28, body_len=4.4, body_w=1.8, belt=1.0, keep=(), fine=1.0):
     """merge parts per slot, compute normals + ambient occlusion, make the far-distance version"""
     bv = bvh_of(kit.parts); rng = random.Random(4)
     dirs = []
@@ -203,7 +210,7 @@ def finish(kit, name, lo_ratio=.28, body_len=4.4, body_w=1.8, belt=1.0, keep=())
             if lod != 'hi':
                 if lod == 'far' and slot in ('metal', 'live', 'glow', 'livY', 'livG', 'led', 'rearY', 'ambF'): continue
                 if len(me.polygons) < 40 or slot in keep: rec[lod] = rec['hi']; continue
-                m = ob.modifiers.new('d', 'DECIMATE'); m.ratio = lo_ratio if lod == 'lo' else .13 if slot in ('paint', 'shirt', 'matD') else .05
+                m = ob.modifiers.new('d', 'DECIMATE'); m.ratio = (lo_ratio * fine if slot == 'paint' else lo_ratio) if lod == 'lo' else .13 * (fine if slot == 'paint' else 1) if slot in ('paint', 'shirt', 'matD') else .05
                 M = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
             else: M = me
             nl = len(M.loops); vi = np.empty(nl, int); M.loops.foreach_get('vertex_index', vi)
@@ -218,11 +225,11 @@ def finish(kit, name, lo_ratio=.28, body_len=4.4, body_w=1.8, belt=1.0, keep=())
 
 def pack(P, N, U, C, A):
     """unique vertices + index; quantised"""
-    q = np.concatenate([np.round(P * 4000).astype(int), np.round(np.clip(N, -1, 1) * 127).astype(int), np.round(np.clip(U, 0, 1) * 65535).astype(int), np.round(np.clip(C, 0, 1) * 255).astype(int), np.round(np.clip(A, 0, 1) * 255).astype(int)[:, None]], 1)
+    q = np.concatenate([np.round(P * 4000).astype(int), np.round(np.clip(N, -1, 1) * 32000).astype(int), np.round(np.clip(U, 0, 1) * 65535).astype(int), np.round(np.clip(C, 0, 1) * 255).astype(int), np.round(np.clip(A, 0, 1) * 255).astype(int)[:, None]], 1)
     u, inv = np.unique(q, axis=0, return_inverse=True); return u, inv.reshape(-1)
 
 def write_pack(path, models):
-    """header JSON + blobs. per mesh: pos i16*3, normal i8*3+pad, uv u16*2, colour u8*3 + ao u8, index u16/u32"""
+    """header JSON + blobs. per mesh: pos i16*3, normal i16*3+pad, uv u16*2, colour u8*3 + ao u8, index u16/u32"""
     head = {}; blob = bytearray(); seen = {}
     for name, (slots, meta) in models.items():
         head[name] = dict(meta=meta, slots={})
@@ -232,9 +239,9 @@ def write_pack(path, models):
                 if id(u) not in seen:
                     n = len(u); o = len(blob)
                     blob += np.clip(u[:, :3], -32767, 32767).astype('<i2').tobytes(); blob += b'\0' * (-len(blob) % 4)
-                    blob += np.concatenate([u[:, 3:6], np.zeros((n, 1), int)], 1).astype('i1').tobytes() + u[:, 6:8].astype('<u2').tobytes() + u[:, 8:12].astype('u1').tobytes()
+                    blob += np.concatenate([u[:, 3:6], np.zeros((n, 1), int)], 1).astype('<i2').tobytes() + u[:, 6:8].astype('<u2').tobytes() + u[:, 8:12].astype('u1').tobytes()
                     blob += ix.astype('<u4' if n > 65535 else '<u2').tobytes(); blob += b'\0' * (-len(blob) % 4); seen[id(u)] = [o, n, len(ix)]
                 e[lod] = seen[id(u)]
             head[name]['slots'][slot] = e
     h = json.dumps(head, separators=(',', ':')).encode(); h += b' ' * (-len(h) % 4)
-    open(path, 'wb').write(b'UFM1' + struct.pack('<I', len(h)) + h + blob); return len(blob)
+    open(path, 'wb').write(b'UFM2' + struct.pack('<I', len(h)) + h + blob); return len(blob)

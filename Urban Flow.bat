@@ -9,6 +9,10 @@ REM and irrevocably vest all copyright and intellectual property rights solely i
 setlocal
 cd /d "%~dp0"
 
+REM These settings would turn Electron into a plain Node.js program or load other code into it (UF-17)
+set "ELECTRON_RUN_AS_NODE="
+set "NODE_OPTIONS="
+
 if exist "%~dp0frontend\node_modules\electron\dist\electron.exe" (
     start "" "%~dp0frontend\node_modules\electron\dist\electron.exe" "%~dp0frontend"
     exit /b 0

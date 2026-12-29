@@ -6,18 +6,26 @@ Original Author & Sole Intellectual Property Owner: Urban Flow
 Any additions, modifications, or contributed files to this project automatically
 and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
-Versioned local communication contracts (v1.0.0) shared with TrafficSimulation.
+Versioned local communication contracts (v1.0.0) of the backend and the simulator.
+
+backend/sim_bridge_contracts.py and simulator/simulation/bridge_contracts.py are the same file, because each program
+must work without the other one. Change both together; a test compares them (FL-3).
 """
 from __future__ import annotations
 
 import collections
 import datetime
+import functools
+import hashlib
+import hmac
+import time
 import math
 import os
 import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -57,26 +65,73 @@ def is_valid_bridge_token(token: Any) -> bool:
     return isinstance(token, str) and bool(_TOKEN_RE.fullmatch(token.strip()))
 
 
+def _windows_program(name: str) -> str:
+    return str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / name)
+
+
+def _run_windows_program(name: str, *args: str) -> str:
+    done = subprocess.run(
+        [_windows_program(name), *args], capture_output=True, text=True, errors="replace", timeout=20, creationflags=0x08000000
+    )
+    if done.returncode != 0:
+        raise OSError(f"{name} failed with code {done.returncode}")
+    return done.stdout
+
+
+@functools.lru_cache(maxsize=None)
+def _windows_user_sid() -> str:
+    """The number of this account. Its name is not enough: it can be changed in the environment or exist twice."""
+    found = re.findall(r"S-1-[0-9-]+", _run_windows_program("whoami.exe", "/user", "/fo", "csv", "/nh"))
+    if not found:
+        raise OSError("the account of this user is unknown")
+    return found[-1]
+
+
 def _secure_bridge_path(path: Path) -> None:
-    if not path.exists():
-        return
+    """Only this user may use the file or folder. Raises OSError if that cannot be set."""
     if sys.platform == "win32":
-        username = os.environ.get("USERNAME") or os.environ.get("USER")
-        if username:
-            perm = f"{username}:(OI)(CI)(F)" if path.is_dir() else f"{username}:(R,W)"
-            subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
-                capture_output=True,
-                check=False,
-            )
-    elif hasattr(os, "chmod"):
+        rights = "(OI)(CI)(F)" if path.is_dir() else "(R,W)"
+        try:
+            _run_windows_program("icacls.exe", str(path), "/inheritance:r", "/grant:r", f"*{_windows_user_sid()}:{rights}")
+        except subprocess.TimeoutExpired as exc:
+            raise OSError("setting the rights took too long") from exc
+    else:
         os.chmod(path, 0o700 if path.is_dir() else 0o600)
+
+
+def _save_bridge_token(path: Path, token: str, replace: bool) -> None:
+    """The file is private before the key is written into it, and complete before it gets its name (FL-3)."""
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=".bridge_", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(handle, "w", encoding="ascii") as f:
+            _secure_bridge_path(tmp)
+            f.write(token)
+        if replace:
+            os.replace(tmp, path)
+        elif sys.platform == "win32":
+            os.rename(tmp, path)  # fails if the file exists
+        else:
+            os.link(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _read_bridge_token(path: Path) -> str:
+    token = path.read_text(encoding="utf-8").strip()
+    if not is_valid_bridge_token(token):
+        raise ValueError("Stored bridge token is malformed; refusing insecure fallback")
+    try:
+        _secure_bridge_path(path)
+    except OSError:  # for example a file that belongs to the administrator: a private file of our own takes its place
+        _save_bridge_token(path, token, replace=True)
+    return token
 
 
 def get_or_create_bridge_token(token_path: Optional[Path] = None, rotate: bool = False) -> str:
     """
     Retrieve or cryptographically generate the shared localhost bridge token.
-    Fails closed (raises RuntimeError/ValueError) if provisioning or storage fails.
+    Fails closed (raises RuntimeError/ValueError) if provisioning, securing or storage fails.
     """
     if not rotate:
         env_tok = os.getenv(BRIDGE_TOKEN_ENV)
@@ -91,18 +146,12 @@ def get_or_create_bridge_token(token_path: Optional[Path] = None, rotate: bool =
         path.parent.mkdir(parents=True, exist_ok=True)
         _secure_bridge_path(path.parent)
         if not rotate and path.is_file():
-            existing = path.read_text(encoding="utf-8").strip()
-            if not is_valid_bridge_token(existing):
-                raise ValueError("Stored bridge token is malformed; refusing insecure fallback")
-            _secure_bridge_path(path)
-            return existing
-
+            return _read_bridge_token(path)
         new_tok = secrets.token_urlsafe(32)
-        tmp_path = path.with_suffix(".tmp")
-        tmp_path.write_text(new_tok, encoding="utf-8")
-        _secure_bridge_path(tmp_path)
-        tmp_path.replace(path)
-        _secure_bridge_path(path)
+        try:
+            _save_bridge_token(path, new_tok, replace=rotate)
+        except FileExistsError:  # the backend and the simulator were started at the same time: both use the first key
+            return _read_bridge_token(path)
         return new_tok
     except ValueError:
         raise
@@ -112,6 +161,42 @@ def get_or_create_bridge_token(token_path: Optional[Path] = None, rotate: bool =
 
 def rotate_bridge_token(token_path: Optional[Path] = None) -> str:
     return get_or_create_bridge_token(token_path=token_path, rotate=True)
+
+
+# --- One-time sign-in codes for the simulator page --------------------------
+SIM_LOGIN_SECONDS = 120
+SIM_PAGE_ROLES = ("viewer", "operator")
+
+
+def _sim_login_signature(bridge_token: str, expiry: int, role: str, nonce: str) -> str:
+    key = hmac.new(bridge_token.strip().encode("ascii"), b"urban-flow/sim-login/v2", hashlib.sha256).digest()
+    return hmac.new(key, f"{expiry}.{role}.{nonce}".encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def create_sim_login_code(bridge_token: str, role: str = "operator") -> str:
+    """
+    Only programs that can read the bridge token can make one. Valid for two minutes, usable once.
+    The role is part of the signature: "viewer" may only look, "operator" may also control and record.
+    """
+    if not is_valid_bridge_token(bridge_token):
+        raise ValueError("A valid bridge token is required")
+    if role not in SIM_PAGE_ROLES:
+        raise ValueError("Unknown simulator role")
+    expiry, nonce = int(time.time()) + SIM_LOGIN_SECONDS, secrets.token_urlsafe(24)
+    return f"ufsim2.{expiry}.{role}.{nonce}.{_sim_login_signature(bridge_token, expiry, role, nonce)}"
+
+
+def read_sim_login_code(code: Any, bridge_token: str) -> Optional[Tuple[str, str]]:
+    """Return (nonce, role) of a genuine, unexpired code. The caller must accept each nonce only once."""
+    if not isinstance(code, str) or len(code) > 256 or not code.isascii() or not is_valid_bridge_token(bridge_token):
+        return None
+    parts = code.strip().split(".")
+    if len(parts) != 5 or parts[0] != "ufsim2" or not parts[1].isdigit() or len(parts[1]) > 12 or parts[2] not in SIM_PAGE_ROLES:
+        return None
+    expiry, role, nonce = int(parts[1]), parts[2], parts[3]
+    if not hmac.compare_digest(parts[4], _sim_login_signature(bridge_token, expiry, role, nonce)):
+        return None
+    return (nonce, role) if 0 < expiry - time.time() <= SIM_LOGIN_SECONDS + 5 else None
 
 
 def new_message_id(prefix: str = "msg") -> str:
@@ -362,7 +447,12 @@ class BoundedMessageStore:
         self._seen: set[str] = set()
         self._lock = threading.Lock()
 
+    def __contains__(self, message_id: str) -> bool:
+        with self._lock:
+            return message_id in self._seen
+
     def check_and_record(self, message_id: str) -> bool:
+        """Return True if message_id is new (recorded); False if duplicate."""
         with self._lock:
             if message_id in self._seen:
                 return False
@@ -377,3 +467,28 @@ class BoundedMessageStore:
         with self._lock:
             self._order.clear()
             self._seen.clear()
+
+
+class BoundedMessageQueue:
+    """Thread-safe bounded FIFO queue for validated bridge events."""
+
+    def __init__(self, max_size: int = 256) -> None:
+        self._queue: collections.deque[dict] = collections.deque(maxlen=max(8, int(max_size)))
+        self._lock = threading.Lock()
+
+    def push(self, item: dict) -> int:
+        with self._lock:
+            self._queue.append(dict(item))
+            return len(self._queue)
+
+    def snapshot(self) -> List[dict]:
+        with self._lock:
+            return list(self._queue)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._queue.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._queue)
