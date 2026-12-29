@@ -92,7 +92,7 @@ def _secure_bridge_path(path: Path) -> None:
     if sys.platform == "win32":
         rights = "(OI)(CI)(F)" if path.is_dir() else "(R,W)"
         try:
-            _run_windows_program("icacls.exe", str(path), "/inheritance:r", "/grant:r", f"*{_windows_user_sid()}:{rights}")
+            _run_windows_program("icacls.exe", str(path), "/inheritance:r", "/grant:r", f"*{_windows_user_sid()}:{rights}", "/remove:g", "*S-1-5-18", "*S-1-5-32-544", "*S-1-3-4")
         except subprocess.TimeoutExpired as exc:
             raise OSError("setting the rights took too long") from exc
     else:

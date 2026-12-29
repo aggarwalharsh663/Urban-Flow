@@ -181,7 +181,10 @@ def test_other_users_of_the_computer_cannot_change_the_program(installer, tmp_pa
 def test_the_permissions_of_a_private_folder_are_not_changed(installer, tmp_path):
     before = subprocess.run(["icacls", str(tmp_path)], capture_output=True, text=True).stdout
     assert installer(tmp_path / "Urban Flow")[0]
-    assert "(I)" in subprocess.run(["icacls", str(tmp_path / "Urban Flow")], capture_output=True, text=True).stdout
+    child = subprocess.run(["icacls", str(tmp_path / "Urban Flow")], capture_output=True, text=True).stdout
+    parent_aces = {line.replace(str(tmp_path), "").replace("(I)", "").strip() for line in before.splitlines() if ":(" in line}
+    child_aces = {line.replace(str(tmp_path / "Urban Flow"), "").replace("(I)", "").strip() for line in child.splitlines() if ":(" in line}
+    assert child_aces == parent_aces
     assert subprocess.run(["icacls", str(tmp_path)], capture_output=True, text=True).stdout == before
 
 

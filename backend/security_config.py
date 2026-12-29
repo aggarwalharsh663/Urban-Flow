@@ -270,7 +270,7 @@ def secure_file_permissions(path: Path):
             if username:
                 perm = f"{username}:(OI)(CI)(F)" if path.is_dir() else f"{username}:(R,W)"
                 subprocess.run(
-                    ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
+                    ["icacls", str(path), "/inheritance:r", "/grant:r", perm, "/remove:g", "*S-1-5-18", "*S-1-5-32-544", "*S-1-3-4"],
                     capture_output=True,
                     check=False,
                 )
