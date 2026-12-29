@@ -33,7 +33,9 @@ if (-not (Test-Path $VenvPython)) {
 }
 
 # Check if dependencies are already satisfied offline (avoids unnecessary outbound firewall traffic)
-$DepsCheck = & $VenvPython -c "import fastapi, uvicorn, pydantic; print('OK')" 2>$null
+# Everything that is needed, also for pictures and videos (UF-23). Looks only whether it is there, so it is quick.
+$CheckPackages = "from importlib.util import find_spec as f; print('OK' if all(map(f, ['fastapi', 'uvicorn', 'pydantic', 'multipart', 'dotenv', 'PIL', 'numpy', 'cv2', 'torch', 'ultralytics'])) else 'MISSING')"
+$DepsCheck = & $VenvPython -c $CheckPackages 2>$null
 if ($LASTEXITCODE -eq 0 -and $DepsCheck -eq "OK") {
     Write-Host "Backend dependencies are already installed and satisfied offline."
     exit 0
@@ -50,7 +52,7 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "Installing dependencies from requirements.txt..."
 & $VenvPython -m pip install -r (Join-Path $BackendPath "requirements.txt") --index-url $PackageIndex --timeout 30 --retries 2
 if ($LASTEXITCODE -ne 0) {
-    $DepsCheckPost = & $VenvPython -c "import fastapi, uvicorn, pydantic; print('OK')" 2>$null
+    $DepsCheckPost = & $VenvPython -c $CheckPackages 2>$null
     if ($LASTEXITCODE -eq 0 -and $DepsCheckPost -eq "OK") {
         Write-Host "[WARNING] Outbound connection to PyPI was limited by firewall, but essential dependencies are available."
     } else {

@@ -1,6 +1,6 @@
 # VIT Vellore Campus - 3D Traffic Sim
 
-Double-click **start.bat** (or open `index.html` in Chrome or Edge). No install and no internet needed; three.js is in `vendor/`.
+Double-click **start.bat** (needs Python or Node.js; or open `index.html` in Chrome or Edge). The simulation runs without internet; all libraries and fonts are in `vendor/`. Only the pictures of the 2D street map and the satellite view come from the internet.
 
 ## How the map was built
 * Positions and shapes: every road, building footprint, the campus boundary wall, VIT Lake, the railway, parking lots,

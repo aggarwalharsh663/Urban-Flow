@@ -1,4 +1,4 @@
-"""Export 4 incoming-approach MP4 test clips from VIT_Campus_Sim_Copy to Desktop\\VIT_Test_Clips."""
+"""Export 4 incoming-approach MP4 test clips from VIT_Campus_Sim_Copy to test_clips in this folder."""
 import asyncio
 import base64
 import json
@@ -14,9 +14,9 @@ import cv2
 import numpy as np
 import websockets
 
-ROOT = Path(r"C:\Users\HARSH AGGARWAL\.gemini\antigravity\scratch\Urban-Flow")
+ROOT = Path(__file__).resolve().parents[1]
 SIM_COPY = ROOT / "VIT_Campus_Sim_Copy"
-OUT_DIR = Path(r"C:\Users\HARSH AGGARWAL\OneDrive\Desktop\VIT_Test_Clips")
+OUT_DIR = ROOT / "VIT_SimTraining_Exact" / "test_clips"
 EDGE_PROFILE = Path(os.environ.get("TEMP", r"C:\Temp")) / "vit_clips_export_profile"
 
 

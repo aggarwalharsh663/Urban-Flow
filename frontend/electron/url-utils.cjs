@@ -129,7 +129,8 @@ function validateExternalUrl(rawUrl, customTrustedDomains = null) {
 
   // Trusted domain check
   const trustedList = customTrustedDomains || TRUSTED_EXTERNAL_DOMAINS;
-  const isTrusted = trustedList.some((allowed) => isMatchingDomain(hostname, allowed));
+  // Unencrypted pages can be changed on the way, so they are never opened without asking (UF-24)
+  const isTrusted = protocol === 'https:' && trustedList.some((allowed) => isMatchingDomain(hostname, allowed));
 
   return {
     valid: true,

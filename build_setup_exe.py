@@ -5,12 +5,16 @@
 # Any additions, modifications, or contributed files to this project automatically
 # and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
-import zipfile
+import tempfile
 from pathlib import Path
+
+import release_packaging
+import windows_signing
 
 WORK_DIR = Path(__file__).resolve().parent
 
@@ -42,149 +46,44 @@ for arg in sys.argv[1:]:
     elif arg.startswith("--out="):
         OUT_EXE = Path(arg.split("=", 1)[1])
 
-EXCLUDE_PATTERNS = [
-    ".git",
-    "__pycache__",
-    ".pytest_cache",
-    "backend/uploads",
-    "backend/reports",
-    "simulator/data/clips",
-    "frontend/node_modules",
-    "frontend/.output",
-    "frontend/.nitro",
-    "urban_flow_payload.zip",
-    "update_payload.zip",
-    "backend/.urban_flow_token",
-    "electron.log",
-    "debug.log",
-    ".urban_flow_token",
-    "urban flow setup.exe",
-    "urban-flow-v1.0-standalone.zip",
-    "electron_unsigned.exe",
-    "electron_test.exe",
-]
-
 def is_excluded(rel_str: str) -> bool:
-    normalized = rel_str.replace("\\", "/").lower()
-    for pat in EXCLUDE_PATTERNS:
-        if pat.lower() in normalized:
-            return True
-    if normalized.endswith((".pyc", ".pyo", ".log", ".tmp", ".bak")):
-        return True
-    return False
+    """True if the file does not belong in a release. The rules are in release_packaging.py (UF-04)."""
+    return not release_packaging.approved(rel_str.replace("\\", "/"))
 
-def sign_binaries_in_dir(target_dir: Path):
-    """Ensure critical Windows executables in target_dir are unblocked.
-    Only sign if a genuine, non-self-signed certificate from a trusted CA is available.
-    Never sign with local self-signed certificates, as Smart App Control blocks them."""
-    if not target_dir.is_dir():
-        return
-    safe_target = str(target_dir).replace("'", "''")
-    unblock_script = f"""
-    $targets = @(
-        '{safe_target}\\backend\\python\\python.exe',
-        '{safe_target}\\backend\\python\\pythonw.exe',
-        '{safe_target}\\Urban Flow.exe',
-        '{safe_target}\\updater.exe'
-    )
-    foreach ($t in $targets) {{
-        if (Test-Path $t) {{
-            Unblock-File -Path $t -ErrorAction SilentlyContinue
-        }}
-    }}
-    $now = Get-Date
-    $cert = Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object {{
-        $_.HasPrivateKey -and ($_.Issuer -ne $_.Subject) -and ($_.NotAfter -gt $now) -and ($_.NotBefore -le $now)
-    }} | Select-Object -First 1
-    if ($cert) {{
-        $customTargets = @(
-            '{safe_target}\\Urban Flow.exe',
-            '{safe_target}\\updater.exe'
-        )
-        foreach ($t in $customTargets) {{
-            if (Test-Path $t) {{
-                $sig = Set-AuthenticodeSignature -FilePath $t -Certificate $cert
-                if ($sig.Status -ne 'Valid') {{
-                    Write-Warning "Signature status for $($t): $($sig.StatusMessage)"
-                }}
-            }}
-        }}
-    }}
-    """
-    res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", unblock_script], capture_output=True, text=True)
-    if res.stdout and res.stdout.strip():
-        print(res.stdout.strip())
-    if res.stderr and res.stderr.strip():
-        print(res.stderr.strip(), file=sys.stderr)
-    if res.returncode != 0:
-        print(f"Warning: Binary unblock/signing script exited with code {res.returncode}", file=sys.stderr)
+
+def build_payload(payload_zip: Path, work_dir: Path, source_dir: Path, strict: bool = False, signing=None) -> None:
+    """The only function that makes the release payload. Raises ReleaseBlocked and leaves no payload with a finding."""
+    files, origin = release_packaging.select_release(work_dir, source_dir, strict=strict)
+    with tempfile.TemporaryDirectory(prefix="urbanflow-signing-") as folder:
+        if signing:
+            windows_signing.sign_copies(files, origin, Path(folder), signing)
+        release_packaging.build_archive(payload_zip, files, origin)
+
+
+def installer_source(setup_cs: Path, payload_zip: Path) -> str:
+    """The source of the installer with the checksum of its payload. The installer refuses any other payload (UF-16)."""
+    source, empty = setup_cs.read_text(encoding="utf-8"), 'ExpectedPayloadSha256 = ""'
+    if source.count(empty) != 1:
+        sys.exit("setup_form.cs has no place for the checksum. No installer was built.")
+    with payload_zip.open("rb") as payload:
+        return source.replace(empty, f'ExpectedPayloadSha256 = "{hashlib.file_digest(payload, "sha256").hexdigest()}"')
+
 
 def main():
+    """Development build by default. With --production every file of ours is signed and checked, or nothing is released."""
+    production = "--production" in sys.argv
+    signing = windows_signing.load_settings() if production else None  # stops here if signing is not possible
     payload_zip = WORK_DIR / "urban_flow_payload.zip"
     has_source_override = any(arg.startswith("--source=") for arg in sys.argv[1:])
-    rebuild_zip = "--rebuild-zip" in sys.argv or has_source_override or not payload_zip.exists() or payload_zip.stat().st_size < 100 * 1024 * 1024
+    rebuild_zip = production or "--rebuild-zip" in sys.argv or has_source_override or not payload_zip.exists() or payload_zip.stat().st_size < 100 * 1024 * 1024
 
     if rebuild_zip:
-        print("=== [1/3] Signing binaries and building Complete Urban Flow payload ZIP ===")
-        sign_binaries_in_dir(SOURCE_DIR)
-        sign_binaries_in_dir(WORK_DIR)
-        if payload_zip.exists():
-            payload_zip.unlink()
-
-        added_arcnames = set()
-        total_files = 0
-
-        with zipfile.ZipFile(payload_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-            # 1. Add all files from SOURCE_DIR (full runtime, models, electron)
-            for root, dirs, files in os.walk(SOURCE_DIR):
-                for file in files:
-                    full_path = Path(root) / file
-                    rel = full_path.relative_to(SOURCE_DIR)
-                    rel_str = str(rel)
-
-                    if is_excluded(rel_str):
-                        continue
-
-                    arcname = rel_str.replace("\\", "/")
-
-                    # Always take latest files from WORK_DIR if they exist
-                    work_override = WORK_DIR / rel
-                    if work_override.is_file():
-                        zf.write(work_override, arcname=arcname)
-                    else:
-                        zf.write(full_path, arcname=arcname)
-
-                    added_arcnames.add(arcname)
-                    total_files += 1
-
-                    if total_files % 1000 == 0:
-                        print(f"Packaged {total_files} files...", flush=True)
-
-            # 2. Add any additional files from WORK_DIR that might not be in SOURCE_DIR
-            for root, dirs, files in os.walk(WORK_DIR):
-                rel_dir = Path(root).relative_to(WORK_DIR)
-                if any(k in str(rel_dir).replace("\\", "/").lower() for k in [".git", "__pycache__", "dist-zip", "urbanflow-update", "update_stage"]):
-                    continue
-
-                for file in files:
-                    if file.lower() in {"urban_flow_payload.zip", "update_payload.zip", "urban flow setup.exe"} or file.lower().endswith(".zip"):
-                        continue
-                    full_path = Path(root) / file
-                    rel = full_path.relative_to(WORK_DIR)
-                    rel_str = str(rel)
-
-                    if is_excluded(rel_str):
-                        continue
-
-                    arcname = rel_str.replace("\\", "/")
-                    if arcname not in added_arcnames:
-                        zf.write(full_path, arcname=arcname)
-                        added_arcnames.add(arcname)
-                        total_files += 1
+        print("=== [1/3] Building Complete Urban Flow payload ZIP ===")
+        build_payload(payload_zip, WORK_DIR, SOURCE_DIR, strict=production or "--strict" in sys.argv, signing=signing)
     else:
-        print(f"Using existing payload ZIP: {payload_zip.name} ({payload_zip.stat().st_size / (1024 * 1024):.1f} MB)")
-
-    payload_size_mb = payload_zip.stat().st_size / (1024 * 1024)
+        print(f"Checking existing payload ZIP: {payload_zip.name} ({payload_zip.stat().st_size / (1024 * 1024):.1f} MB)")
+        release_packaging.verify_archive(payload_zip)
+    records = windows_signing.verify([payload_zip], signing.publisher) if signing else []
 
     print(f"=== [2/3] Compiling {OUT_EXE.name} with csc.exe ===")
     setup_cs = WORK_DIR / "setup_form.cs"
@@ -192,54 +91,42 @@ def main():
     manifest = WORK_DIR / "app.manifest"
     emblem = WORK_DIR / "frontend/public/urban-flow-dark.png"
 
-    local_out = WORK_DIR / "Urban Flow Setup.exe"
-    cmd = [
-        str(CSC_EXE),
-        "/nologo",
-        "/target:winexe",
-        "/platform:x64",
-        "/optimize+",
-        f"/out:{local_out}",
-        f"/win32icon:{icon_ico}",
-        f"/win32manifest:{manifest}",
-        "/reference:System.IO.Compression.dll",
-        "/reference:System.IO.Compression.FileSystem.dll",
-        f"/resource:{payload_zip},urban_flow_payload.zip",
-    ]
-    if emblem.is_file():
-        cmd.append(f"/resource:{emblem},urban_flow_emblem.png")
-    cmd.append(str(setup_cs))
+    # Compiled in a temporary folder: a file that could not be signed never gets the place of a release
+    with tempfile.TemporaryDirectory(prefix="urbanflow-setup-") as folder:
+        local_out = Path(folder).resolve() / "Urban Flow Setup.exe"
+        cmd = [
+            str(CSC_EXE),
+            "/nologo",
+            "/target:winexe",
+            "/platform:x64",
+            "/optimize+",
+            f"/out:{local_out}",
+            f"/win32icon:{icon_ico}",
+            f"/win32manifest:{manifest}",
+            "/reference:System.IO.Compression.dll",
+            "/reference:System.IO.Compression.FileSystem.dll",
+            f"/resource:{payload_zip},urban_flow_payload.zip",
+        ]
+        if emblem.is_file():
+            cmd.append(f"/resource:{emblem},urban_flow_emblem.png")
+        source = Path(folder).resolve() / "setup_form.cs"
+        source.write_text(installer_source(setup_cs, payload_zip), encoding="utf-8-sig")
+        cmd.append(str(source))
 
-    print("Running 64-bit C# compilation...")
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        print("Compilation STDERR:\n", res.stderr)
-        print("Compilation STDOUT:\n", res.stdout)
-        sys.exit(res.returncode)
+        print("Running 64-bit C# compilation...")
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("Compilation STDERR:\n", res.stderr)
+            print("Compilation STDOUT:\n", res.stdout)
+            sys.exit(res.returncode)
 
-    if local_out != OUT_EXE:
+        print("=== [3/3] Signing the installer ===" if signing else "=== [3/3] Signing skipped, development build ===")
+        if signing:
+            windows_signing.sign([local_out], signing)
+            records = windows_signing.verify([local_out], signing.publisher) + records
         shutil.copy2(local_out, OUT_EXE)
-        print(f"Copied {local_out.name} to {OUT_EXE}")
-        try:
-            local_out.unlink()
-        except Exception:
-            pass
-
+    windows_signing.write_report(OUT_EXE, records)
     print(f"SUCCESS: {OUT_EXE} compiled cleanly! ({OUT_EXE.stat().st_size / (1024 * 1024):.1f} MB)")
-
-    print("=== [3/4] Unblocking output executable ===")
-    safe_out = str(OUT_EXE).replace("'", "''")
-    sign_script = f"""
-    $outPath = '{safe_out}'
-    Unblock-File -Path $outPath -ErrorAction SilentlyContinue
-    """
-    res_sign = subprocess.run(["powershell", "-NoProfile", "-Command", sign_script], capture_output=True, text=True)
-    if res_sign.stdout and res_sign.stdout.strip():
-        print(res_sign.stdout.strip())
-    if res_sign.stderr and res_sign.stderr.strip():
-        print(res_sign.stderr.strip(), file=sys.stderr)
-    if res_sign.returncode != 0:
-        print(f"Warning: Executable signing script exited with code {res_sign.returncode}", file=sys.stderr)
 
     if "--clean" in sys.argv and payload_zip.is_file():
         try:
@@ -249,4 +136,7 @@ def main():
             pass
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (release_packaging.ReleaseBlocked, windows_signing.SigningError) as blocked:
+        sys.exit(f"{blocked}\nNo installer was built.")

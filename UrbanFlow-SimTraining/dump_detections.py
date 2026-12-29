@@ -1,7 +1,7 @@
 """Urban Flow - save what the new model sees, so the counting rules can be tuned without re-running it.
 
 Run on the laptop that has Urban Flow installed (Dump detections.bat does this for you):
-    python dump_detections.py <model.pt> <folder-with-junction-folders> [more folders ...]
+    python dump_detections.py <model.pt> <folder-with-junction-folders> [more folders ...] [--sha256 <checksum>]
 The folder named 'data' is limited to the 8 test junctions in val_junctions.txt.
 Each junction folder holds north.mp4 south.mp4 east.mp4 west.mp4.
 Result: detections.zip  (small - send it to Claude).
@@ -19,7 +19,32 @@ BACKEND = Path(os.environ.get("URBANFLOW_BACKEND", Path(os.environ.get("LOCALAPP
 RECORD_CONF = 0.10          # record weak detections too, so the tuning can choose the threshold itself
 
 
+# The model this kit was made for, the same as in backend/run-backend-sim-trained.bat.
+TRUSTED_SHA256 = "ed7fd7f80125dc1a6a7d170d38fa0a7aefc34a3a77d62ff835a17ab5b47d51da"
+
+
+def take_checksum():
+    """--sha256 <checksum> names another model that you trust, for example one that you have just trained."""
+    if "--sha256" not in sys.argv:
+        return TRUSTED_SHA256
+    at = sys.argv.index("--sha256")
+    value = "".join(sys.argv[at + 1:at + 2]).strip().lower()
+    if len(value) != 64 or set(value) - set("0123456789abcdef"):
+        sys.exit("--sha256 needs the 64 characters of a SHA-256 checksum")
+    del sys.argv[at:at + 2]
+    return value
+
+
+def check_model(weights, expected):
+    """The checksum never comes from the file itself: a replaced file would confirm itself (FL-5)."""
+    actual = hashlib.sha256(Path(weights).read_bytes()).hexdigest()
+    if actual != expected:
+        sys.exit(f"{weights} is not the expected model and was not loaded.\n  expected {expected}\n  found    {actual}\n"
+                 "If you have trained it yourself, compare the checksum with result\\report.txt and add: --sha256 <checksum>")
+
+
 def main():
+    expected = take_checksum()
     weights = (Path(sys.argv[1]) if Path(sys.argv[1]).is_absolute() else KIT / sys.argv[1]).resolve()
     dirs = [(Path(a) if Path(a).is_absolute() else KIT / a).resolve() for a in sys.argv[2:]]
     weights_arg = Path(sys.argv[1])
@@ -27,11 +52,12 @@ def main():
         weights_arg = KIT / weights_arg
     if not weights.is_file():
         sys.exit(f"Model not found: {weights}")
+    check_model(weights, expected)
     env = os.environ
     env["URBANFLOW_CAMERA_GEOMETRY"] = str(KIT / "geometry_sim.json")
     env["URBANFLOW_ZONE_BORDER_MARGIN"] = "0"
     env["YOLO_MODEL_PATH"] = str(weights)
-    env["CUSTOM_TRUSTED_MODEL_SHA256"] = hashlib.sha256(weights.read_bytes()).hexdigest()
+    env["CUSTOM_TRUSTED_MODEL_SHA256"] = expected
     sys.path.insert(0, str(BACKEND))
     os.chdir(BACKEND)
     import cv2

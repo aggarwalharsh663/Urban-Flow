@@ -1,18 +1,18 @@
 {
   "name": "Urban Flow Cloud Dev - Harsh Aggarwal",
-  "image": "mcr.microsoft.com/devcontainers/python:3.11-bookworm",
+  "image": "mcr.microsoft.com/devcontainers/python:3.13-bookworm",
   "features": {
     "ghcr.io/devcontainers/features/node:1": {
       "version": "20"
     }
   },
-  "forwardPorts": [8000, 3000],
+  "forwardPorts": [8000, 5174],
   "portsAttributes": {
     "8000": {
       "label": "Urban Flow Backend API",
       "onAutoForward": "notify"
     },
-    "3000": {
+    "5174": {
       "label": "Urban Flow Frontend (Vite)",
       "onAutoForward": "openBrowser"
     }

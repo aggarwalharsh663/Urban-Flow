@@ -1,13 +1,15 @@
 @echo off
 REM Urban Flow backend for SIMULATION videos: simulation-trained model + tuned counting settings.
 REM Real camera videos: use the normal run-backend.bat instead.
+REM setlocal: this model and its checksum must not stay set in the window for later programs (UF-17).
+setlocal
 cd /d "%~dp0"
-set "YOLO_MODEL_PATH=%~dp0urbanflow_sim_trained.pt"
+set "YOLO_MODEL_PATH=%CD%\urbanflow_sim_trained.pt"
 set "CUSTOM_TRUSTED_MODEL_SHA256=ed7fd7f80125dc1a6a7d170d38fa0a7aefc34a3a77d62ff835a17ab5b47d51da"
-set "URBANFLOW_CAMERA_GEOMETRY=%~dp0geometry_sim.json"
+set "URBANFLOW_CAMERA_GEOMETRY=%CD%\geometry_sim.json"
 set URBANFLOW_ZONE_BORDER_MARGIN=0
 set URBANFLOW_EDGE_ASPECT=9
 set URBANFLOW_MIN_SAMPLE_FPS=4
 set URBANFLOW_MIN_BOX_PX=0
 set URBANFLOW_MIN_BOX_FLOOR=4
-call "%~dp0run-backend.bat"
+call ".\run-backend.bat"

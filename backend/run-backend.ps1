@@ -38,7 +38,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Starting FastAPI in Production Mode at http://127.0.0.1:8000"
-$ModelFile = @("yolov8m.pt", "yolov8s.pt", "yolov8n.pt") |
+$ModelFile = @("urbanflow_india.pt", "yolov8s.pt", "yolov8n.pt", "yolov8m.pt") |
     Where-Object { Test-Path (Join-Path $PSScriptRoot $_) } |
     Select-Object -First 1
 if ($ModelFile) {
@@ -48,7 +48,7 @@ if ($ModelFile) {
 }
 
 # Production execution parameters (R7: strictly non-reload, bound to loopback only)
-$UvicornArgs = @("main:app", "--host", "127.0.0.1", "--port", "8000", "--no-server-header")
+$UvicornArgs = @("main:app", "--host", "127.0.0.1", "--port", "8000", "--no-server-header", "--no-proxy-headers")
 Write-Host "Production mode active (secure non-reload execution)"
 
 & $BackendPython -m uvicorn @UvicornArgs

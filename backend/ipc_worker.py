@@ -17,15 +17,20 @@ import os
 import queue
 import shutil
 import sys
+import math
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 # Add backend directory to path
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
+
+from services.cpu_speed import use_full_cpu_speed
+
+use_full_cpu_speed()  # before the slow imports below
 
 try:
     from dotenv import load_dotenv
@@ -45,7 +50,9 @@ from security_config import (
     MAX_VEHICLE_COUNT,
     OperationCancelledError,
     cleanup_storage,
-    read_report_atomic,
+    is_real_folder,
+    is_strong_token,
+    open_report,
     sanitize_junction_name,
     save_report_atomic,
     secure_file_permissions,
@@ -56,29 +63,43 @@ from security_config import (
 
 if (BASE_DIR / ".env").is_file():
     secure_file_permissions(BASE_DIR / ".env")
+from pydantic import BaseModel, ValidationError
+
+from services.analysis_jobs import GIVE_UP_SECONDS, JobLimits, _number
 from services.detection import (
     ModelUnavailableError,
     analyse_image,
     analyse_video,
     configure_pytorch_threads,
     get_detection_status,
+    recover_model,
     warmup_model,
 )
+from services.media_metadata import remove_private_metadata
 from services.video_tracker import (
     analyse_multi_directional_videos,
+    load_camera_geometry,
+    save_approach_zone,
 )
+from services.camera_health import CAMERA_MONITOR, assess_frame
+from services.vit_camera import CameraCheckInput, CameraZoneInput, PictureError, count_in_zone, parse_zone, read_picture
+from services.vit_controller import VitControlInput, control_network
+from services.worker_threads import start_worker
 from services.planning import (
     DEFAULT_ALL_RED_SECONDS,
     DEFAULT_GREEN_BUDGET,
     DEFAULT_YELLOW_SECONDS,
     DIRECTIONS,
     create_signal_plan,
+    whole_seconds,
 )
 
 UPLOAD_DIR = BASE_DIR / "uploads"
 REPORT_DIR = BASE_DIR / "reports"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_DIR.mkdir(parents=True, exist_ok=True)
+if is_real_folder(UPLOAD_DIR):
+    secure_file_permissions(UPLOAD_DIR)  # new uploads and pictures inherit it: only for the current user
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 LOGGER = logging.getLogger("ipc_worker")
@@ -136,9 +157,9 @@ def handle_simulate(data: dict) -> dict:
     counts = _validate_counts(data.get("counts", {}))
     raw_name = data.get("junction_name") or "Demo Junction"
     junction_name = sanitize_junction_name(raw_name)
-    green_budget = max(40, min(600, int(data.get("green_budget", DEFAULT_GREEN_BUDGET))))
-    yellow_seconds = max(1, min(10, int(data.get("yellow_seconds", DEFAULT_YELLOW_SECONDS))))
-    all_red_seconds = max(0, min(10, int(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS))))
+    green_budget = max(40, min(600, whole_seconds(data.get("green_budget", DEFAULT_GREEN_BUDGET), "green_budget")))
+    yellow_seconds = max(1, min(10, whole_seconds(data.get("yellow_seconds", DEFAULT_YELLOW_SECONDS), "yellow_seconds")))
+    all_red_seconds = max(0, min(10, whole_seconds(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS), "all_red_seconds")))
 
     report = create_signal_plan(
         counts,
@@ -155,9 +176,9 @@ def handle_calculate_signal_plan(data: dict) -> dict:
     counts = _validate_counts(data.get("counts", {}))
     raw_name = data.get("junction_name") or "Demo Junction"
     junction_name = sanitize_junction_name(raw_name)
-    green_budget = max(40, min(600, int(data.get("green_budget", DEFAULT_GREEN_BUDGET))))
-    yellow_seconds = max(1, min(10, int(data.get("yellow_seconds", DEFAULT_YELLOW_SECONDS))))
-    all_red_seconds = max(0, min(10, int(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS))))
+    green_budget = max(40, min(600, whole_seconds(data.get("green_budget", DEFAULT_GREEN_BUDGET), "green_budget")))
+    yellow_seconds = max(1, min(10, whole_seconds(data.get("yellow_seconds", DEFAULT_YELLOW_SECONDS), "yellow_seconds")))
+    all_red_seconds = max(0, min(10, whole_seconds(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS), "all_red_seconds")))
 
     report = create_signal_plan(
         counts,
@@ -175,6 +196,24 @@ WINDOWS_RESERVED_DEVICE_NAMES = frozenset({
     "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
     "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 })
+
+
+# Folders the running engine may read media from. main() sets it to the upload folder, where the desktop app
+# has saved the user's file (UF-02). None means that this module is used as a library.
+APPROVED_SOURCE_DIRS: Optional[tuple[Path, ...]] = None
+
+
+def _require_approved_source(raw_path: Path) -> None:
+    """Refuse files outside the approved folders and links, with one answer that does not tell whether a file exists."""
+    if APPROVED_SOURCE_DIRS is None:
+        return
+    try:
+        resolved = raw_path.resolve(strict=True)
+        approved = not raw_path.is_symlink() and any(resolved.parent == d.resolve() for d in APPROVED_SOURCE_DIRS)
+    except OSError:
+        approved = False
+    if not approved:
+        raise PermissionError("The file is not an approved upload.")
 
 
 def validate_source_path(file_path_str: str) -> Path:
@@ -196,6 +235,8 @@ def validate_source_path(file_path_str: str) -> Path:
 
     if raw_path.stem.upper() in WINDOWS_RESERVED_DEVICE_NAMES:
         raise ValueError(f"Invalid file path: reserved device name '{raw_path.stem}'.")
+
+    _require_approved_source(raw_path)
 
     try:
         resolved = raw_path.resolve(strict=True)
@@ -284,7 +325,7 @@ def safe_copy_to_upload_dir(
         if cancellation_check and cancellation_check():
             raise OperationCancelledError("Operation was cancelled before copying commenced.")
 
-        with open(src_path, "rb") as fsrc, open(staging_path, "wb") as fdst:
+        with open(src_path, "rb") as fsrc, open(staging_path, "xb") as fdst:
             while True:
                 if cancellation_check and cancellation_check():
                     raise OperationCancelledError("File copying was cancelled.")
@@ -306,6 +347,8 @@ def safe_copy_to_upload_dir(
                 f"Copy verification failed: expected {file_size} bytes, wrote {copied_bytes} bytes."
             )
 
+        # Only the copy is changed: place, time and device do not belong into the app's folder (UF-20)
+        remove_private_metadata(staging_path, suffix)
         secure_file_permissions(staging_path)
 
         # Atomic finalization
@@ -317,7 +360,45 @@ def safe_copy_to_upload_dir(
         raise
 
 
+LIMITS = JobLimits.from_env()  # the same limits as in the HTTP API (UF-11)
+APP_GONE = threading.Event()  # nobody is left who could use a result (UF-13)
+ANALYSES = {"analyse-image": "image", "analyse-video": "video", "analyse-multi-video": "multi_video"}
+
+
+class AnalysisTimeoutError(ValueError):
+    """The text is for the user."""
+
+
+@contextlib.contextmanager
+def _time_limit(kind: str, req_id: Optional[str]):
+    """Gives the cancellation check of one analysis. It also stops the work when the time is over."""
+    seconds = LIMITS.timeout_for(kind)
+    deadline = time.monotonic() + seconds
+
+    def cancelled() -> bool:
+        return APP_GONE.is_set() or is_request_cancelled(req_id)
+
+    if cancelled():
+        raise OperationCancelledError("The request was cancelled before its work began.")
+    try:
+        yield lambda: cancelled() or time.monotonic() > deadline
+    except OperationCancelledError as exc:
+        if cancelled() or time.monotonic() <= deadline:
+            raise
+        raise AnalysisTimeoutError(f"The analysis timed out after {seconds:g} seconds. Try a shorter video.") from exc
+
+
 def handle_analyse(data: dict, video: bool = False, req_id: Optional[str] = None) -> dict:
+    with _time_limit("video" if video else "image", req_id) as stopped:
+        return _analyse(data, video, req_id, stopped)
+
+
+def handle_analyse_multi_video(data: dict, req_id: Optional[str] = None) -> dict:
+    with _time_limit("multi_video", req_id) as stopped:
+        return _analyse_multi_video(data, req_id, stopped)
+
+
+def _analyse(data: dict, video: bool, req_id: Optional[str], cancel_fn: Callable[[], bool]) -> dict:
     file_path_str = data.get("file_path")
     src_path = validate_source_path(file_path_str)
 
@@ -355,8 +436,6 @@ def handle_analyse(data: dict, video: bool = False, req_id: Optional[str] = None
         else:
             validate_image_file(src_path)
 
-        cancel_fn = (lambda: is_request_cancelled(req_id)) if req_id else None
-
         # Safely copy into UPLOAD_DIR with randomized UUID name (Issue #1: Never move or delete user's source file)
         dest_path, filename = safe_copy_to_upload_dir(
             src_path,
@@ -364,19 +443,20 @@ def handle_analyse(data: dict, video: bool = False, req_id: Optional[str] = None
             cancellation_check=cancel_fn,
         )
         GLOBAL_STORAGE_MANAGER.mark_active(dest_path)
+        GLOBAL_STORAGE_MANAGER.hold(dest_path)
 
-        if cancel_fn and cancel_fn():
+        if cancel_fn():
             raise OperationCancelledError(f"Request {req_id} was cancelled before inference.")
 
-        green_budget = max(40, min(600, int(data.get("green_budget", DEFAULT_GREEN_BUDGET))))
-        yellow_seconds = max(1, min(10, int(data.get("yellow_seconds", DEFAULT_YELLOW_SECONDS))))
-        all_red_seconds = max(0, min(10, int(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS))))
+        green_budget = max(40, min(600, whole_seconds(data.get("green_budget", DEFAULT_GREEN_BUDGET), "green_budget")))
+        yellow_seconds = max(1, min(10, whole_seconds(data.get("yellow_seconds", DEFAULT_YELLOW_SECONDS), "yellow_seconds")))
+        all_red_seconds = max(0, min(10, whole_seconds(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS), "all_red_seconds")))
         raw_name = data.get("junction_name") or dest_path.stem.replace("_", " ").title()
         junction_name = sanitize_junction_name(raw_name)
 
         result = None
 
-        if cancel_fn and cancel_fn():
+        if cancel_fn():
             raise OperationCancelledError(f"Request {req_id} was cancelled.")
 
         if result is None:
@@ -386,7 +466,7 @@ def handle_analyse(data: dict, video: bool = False, req_id: Optional[str] = None
                 result = analyse_image(dest_path, UPLOAD_DIR, cancellation_check=cancel_fn)
             result["analysis_provider"] = "local-yolo"
 
-        if cancel_fn and cancel_fn():
+        if cancel_fn():
             raise OperationCancelledError(f"Request {req_id} was cancelled.")
 
         report = create_signal_plan(
@@ -408,6 +488,7 @@ def handle_analyse(data: dict, video: bool = False, req_id: Optional[str] = None
     except Exception:
         # Clean up only application-owned working copy in UPLOAD_DIR on failure/cancellation
         if dest_path and dest_path.is_file():
+            GLOBAL_STORAGE_MANAGER.unmark_active(dest_path)
             dest_path.unlink(missing_ok=True)
         # CRITICAL: Never delete or unlink src_path under any circumstances
         raise
@@ -418,7 +499,13 @@ def handle_analyse(data: dict, video: bool = False, req_id: Optional[str] = None
         GLOBAL_STORAGE_MANAGER.release(res_id)
 
 
-def handle_analyse_multi_video(data: dict, req_id: Optional[str] = None) -> dict:
+def whole_or_part(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("sample_fps must be a number.")
+    return float(value)
+
+
+def _analyse_multi_video(data: dict, req_id: Optional[str], cancel_fn: Callable[[], bool]) -> dict:
     videos = data.get("videos") or {}
     if not isinstance(videos, dict) or not any(videos.values()):
         raise ValueError("At least one directional video must be provided for multi-video analysis.")
@@ -434,6 +521,8 @@ def handle_analyse_multi_video(data: dict, req_id: Optional[str] = None) -> dict
         norm_dir = dir_name.capitalize()
         if norm_dir not in DIRECTIONS:
             raise ValueError(f"Invalid direction: {dir_name}. Must be North, South, East, or West.")
+        if norm_dir in src_paths:
+            raise ValueError(f"Two videos were given for {norm_dir}.")
         src = validate_source_path(fpath_str)
         size = src.stat().st_size
         if size > MAX_VIDEO_UPLOAD_SIZE_BYTES:
@@ -450,6 +539,7 @@ def handle_analyse_multi_video(data: dict, req_id: Optional[str] = None) -> dict
             header = f.read(32)
         if not verify_magic_bytes(header, suffix):
             raise ValueError(f"Magic bytes verification failed for {norm_dir} video ({suffix}).")
+        validate_video_file(src)
 
         src_paths[norm_dir] = src
         total_size += size
@@ -464,30 +554,31 @@ def handle_analyse_multi_video(data: dict, req_id: Optional[str] = None) -> dict
             dest, filename = safe_copy_to_upload_dir(
                 src,
                 max_size_bytes=MAX_VIDEO_UPLOAD_SIZE_BYTES,
-                cancellation_check=lambda: is_request_cancelled(req_id),
+                cancellation_check=cancel_fn,
             )
             created_dest_files.append(dest)
             dest_paths[norm_dir] = dest
             GLOBAL_STORAGE_MANAGER.mark_active(dest)
+            GLOBAL_STORAGE_MANAGER.hold(dest)
 
-        if req_id and is_request_cancelled(req_id):
+        if cancel_fn():
             raise OperationCancelledError(f"Request {req_id} was cancelled before inference.")
 
-        green_budget = max(40, min(600, int(data.get("green_budget", DEFAULT_GREEN_BUDGET))))
-        yellow_seconds = max(1, min(10, int(data.get("yellow_seconds", DEFAULT_YELLOW_SECONDS))))
-        all_red_seconds = max(0, min(10, int(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS))))
+        green_budget = max(40, min(600, whole_seconds(data.get("green_budget", DEFAULT_GREEN_BUDGET), "green_budget")))
+        yellow_seconds = max(1, min(10, whole_seconds(data.get("yellow_seconds", DEFAULT_YELLOW_SECONDS), "yellow_seconds")))
+        all_red_seconds = max(0, min(10, whole_seconds(data.get("all_red_seconds", DEFAULT_ALL_RED_SECONDS), "all_red_seconds")))
         raw_name = data.get("junction_name") or "Multi-Camera Junction"
         junction_name = sanitize_junction_name(raw_name)
-        sample_fps = float(data.get("sample_fps", 2.0))
+        sample_fps = max(0.5, min(10.0, whole_or_part(data.get("sample_fps", 2.0))))
 
         result = analyse_multi_directional_videos(
             dest_paths,
             UPLOAD_DIR,
-            cancellation_check=lambda: is_request_cancelled(req_id),
+            cancellation_check=cancel_fn,
             sample_fps=sample_fps,
         )
 
-        if req_id and is_request_cancelled(req_id):
+        if cancel_fn():
             raise OperationCancelledError(f"Request {req_id} was cancelled.")
 
         report = create_signal_plan(
@@ -513,6 +604,7 @@ def handle_analyse_multi_video(data: dict, req_id: Optional[str] = None) -> dict
         # Clean up only application-owned copies in UPLOAD_DIR on failure/cancellation
         for dest in created_dest_files:
             if dest and dest.is_file():
+                GLOBAL_STORAGE_MANAGER.unmark_active(dest)
                 dest.unlink(missing_ok=True)
         # CRITICAL: Never delete or unlink any src in src_paths under any circumstances
         raise
@@ -529,7 +621,7 @@ def handle_get_report(data: dict) -> dict:
     report_path = REPORT_DIR / f"{report_id}.json"
     if not report_path.is_file():
         raise FileNotFoundError("Report not found.")
-    return read_report_atomic(report_path)
+    return open_report(report_path)
 
 
 _REPORT_LOCKS: dict[str, threading.Lock] = {}
@@ -565,10 +657,10 @@ def handle_update_cycle(data: dict) -> dict:
         if not report_path.is_file():
             raise FileNotFoundError("Report not found.")
 
-        report = read_report_atomic(report_path)
-        green_budget = int(data.get("green_budget", report.get("cycle", {}).get("total_green_seconds", DEFAULT_GREEN_BUDGET)))
-        yellow_seconds = int(data.get("yellow_seconds", report.get("cycle", {}).get("yellow_seconds_per_phase", DEFAULT_YELLOW_SECONDS)))
-        all_red_seconds = int(data.get("all_red_seconds", report.get("cycle", {}).get("all_red_seconds_per_phase", DEFAULT_ALL_RED_SECONDS)))
+        report = open_report(report_path)
+        green_budget = whole_seconds(data.get("green_budget", report.get("cycle", {}).get("estimated_full_cycle_seconds", DEFAULT_GREEN_BUDGET)), "green_budget")
+        yellow_seconds = whole_seconds(data.get("yellow_seconds", report.get("cycle", {}).get("yellow_seconds_per_phase", DEFAULT_YELLOW_SECONDS)), "yellow_seconds")
+        all_red_seconds = whole_seconds(data.get("all_red_seconds", report.get("cycle", {}).get("all_red_seconds_per_phase", DEFAULT_ALL_RED_SECONDS)), "all_red_seconds")
 
         updated_report = create_signal_plan(
             report["counts"],
@@ -602,15 +694,15 @@ def handle_update_counts(data: dict) -> dict:
             raise FileNotFoundError("Report not found.")
 
         counts = _validate_counts(data.get("counts", {}))
-        report = read_report_atomic(report_path)
+        report = open_report(report_path)
         analysis_note = report.get("analysis_note") or ""
         review_note = "Directional counts were reviewed and corrected manually; the original detections are unchanged."
         if review_note not in analysis_note:
             analysis_note = f"{analysis_note.rstrip()} {review_note}".strip()
 
-        green_budget = int(data.get("green_budget", report.get("cycle", {}).get("total_green_seconds", DEFAULT_GREEN_BUDGET)))
-        yellow_seconds = int(data.get("yellow_seconds", report.get("cycle", {}).get("yellow_seconds_per_phase", DEFAULT_YELLOW_SECONDS)))
-        all_red_seconds = int(data.get("all_red_seconds", report.get("cycle", {}).get("all_red_seconds_per_phase", DEFAULT_ALL_RED_SECONDS)))
+        green_budget = whole_seconds(data.get("green_budget", report.get("cycle", {}).get("estimated_full_cycle_seconds", DEFAULT_GREEN_BUDGET)), "green_budget")
+        yellow_seconds = whole_seconds(data.get("yellow_seconds", report.get("cycle", {}).get("yellow_seconds_per_phase", DEFAULT_YELLOW_SECONDS)), "yellow_seconds")
+        all_red_seconds = whole_seconds(data.get("all_red_seconds", report.get("cycle", {}).get("all_red_seconds_per_phase", DEFAULT_ALL_RED_SECONDS)), "all_red_seconds")
 
         updated_report = create_signal_plan(
             counts,
@@ -659,9 +751,9 @@ class BoundedCancellationRegistry:
         cleanup_interval_seconds: float = 10.0,
     ) -> None:
         if max_entries is None:
-            max_entries = int(os.environ.get("URBAN_FLOW_MAX_CANCEL_ENTRIES", "10000"))
+            max_entries = int(_number("URBAN_FLOW_MAX_CANCEL_ENTRIES", 10000, 1, 1_000_000))
         if ttl_seconds is None:
-            ttl_seconds = float(os.environ.get("URBAN_FLOW_CANCEL_TTL_SECONDS", "300.0"))
+            ttl_seconds = _number("URBAN_FLOW_CANCEL_TTL_SECONDS", 300.0, 0.001, 86400.0)
 
         self.max_entries = max(1, max_entries)
         self.ttl_seconds = max(0.001, float(ttl_seconds))
@@ -898,6 +990,63 @@ def handle_cancel(data: dict) -> dict:
     return {"cancelled": cancel_id}
 
 
+# --- VIT campus simulation and camera areas, like /api/vit and /api/camera-zones in the web version ---
+def _checked(model: type[BaseModel], data: dict):
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        raise ValueError("Invalid request: the values are not valid.") from exc
+
+
+def _camera_picture(data: dict):
+    with validate_source_path(data.get("file_path")).open("rb") as file:
+        try:
+            return read_picture(file)
+        except PictureError as exc:
+            raise ValueError(f"Invalid request: {exc}") from exc
+
+
+def handle_vit_control(data: dict) -> dict:
+    """Decide the lights of the VIT campus simulation."""
+    network = _checked(VitControlInput, data)
+    cameras = CAMERA_MONITOR.snapshot(network.session)
+    return {"commands": control_network([junction.model_dump() for junction in network.junctions], cameras), "cameras": cameras}
+
+
+def handle_camera_check(data: dict) -> dict:
+    """Judge the newest picture of one camera. No picture at all means the camera is offline."""
+    check = _checked(CameraCheckInput, data)
+    result = assess_frame(_camera_picture(data)) if data.get("file_path") else {"status": "offline"}
+    return {**result, **CAMERA_MONITOR.record(check.session, check.camera, result["status"], check.frame_time)}
+
+
+def handle_camera_count(data: dict) -> dict:
+    """Count the vehicles inside the counting area of one camera picture."""
+    try:
+        area = parse_zone(data.get("zone"))
+    except PictureError as exc:  # the app window answers with "bad request", as the web version does
+        raise ValueError(f"Invalid request: {exc}") from exc
+    frame = _camera_picture(data)
+    return {**assess_frame(frame), **count_in_zone(frame, area, LIMITS.image_timeout)}
+
+
+def handle_camera_zones(_data: dict) -> dict:
+    return {"zones": {d: load_camera_geometry(d).approach_zone for d in DIRECTIONS}}
+
+
+def handle_save_camera_zone(data: dict) -> dict:
+    """Save the counting area of one approach camera. Video analysis then counts only inside it."""
+    if data.get("direction") not in DIRECTIONS:
+        raise ValueError("Unknown direction.")
+    points = _checked(CameraZoneInput, {"points": data.get("points")}).points
+    try:
+        save_approach_zone(data["direction"], points)
+    except (OSError, ValueError) as exc:
+        LOGGER.error("Could not save the counting area: %s", exc)
+        raise ValueError("The counting area could not be saved.") from exc
+    return handle_camera_zones({})
+
+
 # --- IPC Worker Authentication & Action Scoping (U-02) ---
 ACTION_REQUIRED_SCOPES = {
     "health": "read",
@@ -912,6 +1061,11 @@ ACTION_REQUIRED_SCOPES = {
     "analyse-image": "inference:write",
     "analyse-video": "inference:write",
     "analyse-multi-video": "inference:write",
+    "vit-control": "inference:write",
+    "camera-check": "inference:write",
+    "camera-count": "inference:write",
+    "camera-zones": "read",
+    "save-camera-zone": "reports:write",
     "cancel": "admin",
 }
 
@@ -925,7 +1079,7 @@ def get_expected_ipc_tokens() -> list[str]:
     """Retrieve expected session / API tokens from environment or security config."""
     tokens = []
     env_token = os.environ.get("URBAN_FLOW_IPC_TOKEN", "").strip()
-    if env_token:
+    if is_strong_token(env_token):
         tokens.append(env_token)
     try:
         from security_config import get_or_create_api_token
@@ -947,10 +1101,8 @@ def verify_ipc_auth(req: dict) -> tuple[bool, str]:
     if not required_scope:
         return False, f"Unknown action: {action}"
 
-    # Extract token from top-level or data payload
+    # Only the desktop app itself sets this field. "data" can contain values from its page.
     token = req.get("token")
-    if not token and isinstance(req.get("data"), dict):
-        token = req["data"].get("token")
 
     if not token or not isinstance(token, str):
         return False, "Unauthorized: invalid IPC token or insufficient scope"
@@ -1002,6 +1154,11 @@ HANDLERS = {
     "get-report": handle_get_report,
     "update-cycle": handle_update_cycle,
     "update-counts": handle_update_counts,
+    "vit-control": handle_vit_control,
+    "camera-check": handle_camera_check,
+    "camera-count": handle_camera_count,
+    "camera-zones": handle_camera_zones,
+    "save-camera-zone": handle_save_camera_zone,
     "cancel": handle_cancel,
 }
 
@@ -1033,7 +1190,7 @@ def process_ipc_request(req: dict) -> dict:
             return {"id": req_id, "ok": False, "error": unknown_err, "detail": unknown_err}
 
         try:
-            if action in {"analyse-image", "analyse-video", "analyse-multi-video"}:
+            if action in ANALYSES:
                 result = handler(data, req_id=req_id)
             else:
                 result = handler(data)
@@ -1043,6 +1200,9 @@ def process_ipc_request(req: dict) -> dict:
                     LOGGER.info("Write action %s already committed before cancellation check: %s", action, req_id)
                     return {"id": req_id, "ok": True, "result": result}
                 LOGGER.info("Discarding result of cancelled request: %s", req_id)
+                if action in ANALYSES and isinstance(result, dict) and str(result.get("report_id", "")).isalnum():
+                    # Stopped after its report was saved: nobody will ever ask for it (UF-24)
+                    (REPORT_DIR / f"{result['report_id']}.json").unlink(missing_ok=True)
                 return {"id": req_id, "ok": True, "result": {"cancelled": True}}
 
             return {"id": req_id, "ok": True, "result": result}
@@ -1071,7 +1231,47 @@ def process_ipc_request(req: dict) -> dict:
             CANCELLED_REQUESTS.unmark_active(req_id)
 
 
+_hanging: list[concurrent.futures.Future] = []
+
+
+def run_analysis(req: dict) -> dict:
+    """
+    process_ipc_request in a thread of its own. If it does not end long after it was stopped, it hangs inside a
+    library (UF-13): then this answers for it, so that the next analysis can run.
+    """
+    def refuse(text: str) -> dict:
+        return {"id": req.get("id"), "ok": False, "error": text, "detail": text}
+
+    _hanging[:] = [future for future in _hanging if not future.done()]
+    if len(_hanging) >= LIMITS.max_jobs:
+        CANCELLED_REQUESTS.unmark_active(req.get("id"))
+        return refuse("The analysis is unavailable because it hangs. Please restart Urban Flow.")
+    deadline = time.monotonic() + LIMITS.timeout_for(ANALYSES[req["action"]])
+    stopped_at = None
+    work = start_worker(process_ipc_request, req, name="Analysis")
+    while not concurrent.futures.wait([work], timeout=0.5).done:
+        now = time.monotonic()
+        if stopped_at is None and (now > deadline or APP_GONE.is_set() or is_request_cancelled(req.get("id"))):
+            stopped_at = now
+        if stopped_at is not None and now - stopped_at >= GIVE_UP_SECONDS:
+            LOGGER.error("Analysis %s hangs %g seconds after it was stopped. It is given up.", req.get("id"), GIVE_UP_SECONDS)
+            _hanging.append(work)
+            if not APP_GONE.is_set():
+                try:
+                    recover_model(GIVE_UP_SECONDS / 2)
+                except Exception:
+                    LOGGER.exception("The detection model could not be loaded again")
+            return refuse("The analysis timed out. Try another video.")
+    if isinstance(work.exception(), BaseException):  # for example SystemExit, which must not end this program
+        LOGGER.error("Analysis %s crashed", req.get("id"), exc_info=work.exception())
+        return refuse("Internal error while processing the request.")
+    return work.result()
+
+
 def main():
+    global APPROVED_SOURCE_DIRS
+    APPROVED_SOURCE_DIRS = (UPLOAD_DIR,)
+
     # Centralized PyTorch thread configuration at startup to prevent oversubscription (Issue #5)
     try:
         configure_pytorch_threads()
@@ -1081,6 +1281,8 @@ def main():
     # Signal readiness to Electron
     print(json.dumps({"event": "ready", "app": "urban_flow"}), flush=True)
     warmup_model(async_mode=True)
+    # Remove what an interrupted run has left (UF-11)
+    threading.Thread(target=cleanup_storage, args=(UPLOAD_DIR, REPORT_DIR), daemon=True).start()
 
     stdout_lock = threading.Lock()
 
@@ -1101,9 +1303,15 @@ def main():
         "signal-plan",
         "update-cycle",
         "update-counts",
+        "vit-control",
+        "camera-check",
+        "camera-count",
+        "camera-zones",
+        "save-camera-zone",
     }
     fast_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="FastIpcWorker")
-    request_queue: queue.Queue[Optional[dict]] = queue.Queue()
+    # One analysis runs, a few wait. The None that ends the loop needs no place of its own: it can wait for one.
+    request_queue: queue.Queue[Optional[dict]] = queue.Queue(maxsize=max(1, LIMITS.max_queued))
 
     def _reader():
         try:
@@ -1143,10 +1351,16 @@ def main():
                         continue
                     if req.get("id"):
                         CANCELLED_REQUESTS.mark_active(req["id"])
-                    request_queue.put(req)
+                    try:
+                        request_queue.put_nowait(req)
+                    except queue.Full:
+                        CANCELLED_REQUESTS.unmark_active(req.get("id"))
+                        busy = "Too many requests: other videos are being analysed. Please retry in a few moments."
+                        _send_response({"id": req.get("id"), "ok": False, "error": busy, "detail": busy})
                 except Exception as ex:
                     LOGGER.error("Failed to parse stdin line: %s", ex)
         finally:
+            APP_GONE.set()  # the desktop app was closed or has crashed: stop the analysis, start no other one
             request_queue.put(None)
 
     reader_thread = threading.Thread(target=_reader, daemon=True)
@@ -1156,8 +1370,13 @@ def main():
         req = request_queue.get()
         if req is None:
             break
-        resp = process_ipc_request(req)
-        _send_response(resp)
+        resp = run_analysis(req) if req.get("action") in ANALYSES else process_ipc_request(req)
+        try:
+            _send_response(resp)
+        except OSError:
+            if not APP_GONE.is_set():
+                raise
+            break  # the app is gone, nobody reads the answer
 
     try:
         fast_executor.shutdown(wait=False)

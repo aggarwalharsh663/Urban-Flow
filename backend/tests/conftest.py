@@ -6,7 +6,11 @@
 # and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 import pytest
+import security_config
 from security_config import GLOBAL_RATE_LIMITER
+
+# The test client calls itself "testserver". The real app no longer accepts that name (UF-25).
+security_config.DEFAULT_ALLOWED_HOSTS.append("testserver")
 
 
 @pytest.fixture(autouse=True)
@@ -25,3 +29,11 @@ def isolate_camera_geometry(tmp_path_factory, monkeypatch):
     if "URBANFLOW_CAMERA_GEOMETRY" not in os.environ:
         monkeypatch.setenv("URBANFLOW_CAMERA_GEOMETRY", str(tmp_path_factory.getbasetemp() / "no-camera-geometry.json"))
     yield
+
+
+@pytest.fixture(autouse=True)
+def always_analyse_videos(monkeypatch):
+    """A stored result of an earlier test must not hide an error. The tests of the cache switch it on (UF-11)."""
+    from services import video_tracker
+
+    monkeypatch.setattr(video_tracker, "_RESULT_CACHE_ON", False)

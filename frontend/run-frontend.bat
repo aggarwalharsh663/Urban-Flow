@@ -6,7 +6,7 @@ REM Any additions, modifications, or contributed files to this project automatic
 REM and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 cd /d "%~dp0"
 
 if not exist "package.json" (
@@ -36,22 +36,27 @@ if not exist "node_modules\.bin\vite.cmd" (
     exit /b 1
 )
 
-REM Retrieve dev token if backend Python runtime is available (W-01)
-REM URBAN_FLOW_DEV_TOKEN is attached server-side by Vite dev proxy without leaking into client JS
+REM The browser signs in with a one-time code, exactly as in the normal app (UF-01).
+REM Opt-in only: with URBAN_FLOW_DEV_PROXY_AUTH=1 the Vite proxy adds URBAN_FLOW_DEV_TOKEN to every request (W-01).
+REM Anything on this computer that can reach port 5174 then has full API access, so it is off by default.
 set "URBAN_FLOW_DEV_TOKEN="
 set "VITE_API_TOKEN="
 set "VITE_API_URL="
 set "PY_EXE="
-if exist "%~dp0..\backend\python\python.exe" (
-    set "PY_EXE=%~dp0..\backend\python\python.exe"
-) else if exist "%~dp0..\backend\.venv\Scripts\python.exe" (
-    set "PY_EXE=%~dp0..\backend\.venv\Scripts\python.exe"
+REM Relative paths: the name of the folder must not become a part of the Python code below (UF-17)
+if exist "..\backend\python\python.exe" (
+    set "PY_EXE=..\backend\python\python.exe"
+) else if exist "..\backend\.venv\Scripts\python.exe" (
+    set "PY_EXE=..\backend\.venv\Scripts\python.exe"
 )
 
-if defined PY_EXE (
-    for /f "tokens=*" %%T in ('""!PY_EXE!" -c "import sys; sys.path.insert(0, r'%~dp0..\backend'); import security_config; print(security_config.get_or_create_api_token())""') do (
+if defined PY_EXE if "%URBAN_FLOW_DEV_PROXY_AUTH%"=="1" (
+    for /f "tokens=*" %%T in ('%PY_EXE% -c "import sys; sys.path.insert(0, r'..\backend'); import security_config; print(security_config.get_or_create_api_token())"') do (
         set "URBAN_FLOW_DEV_TOKEN=%%T"
     )
+)
+if defined PY_EXE (
+    start "" /b "%PY_EXE%" "..\backend\session_auth.py" open --base http://127.0.0.1:5174 --wait 90
 ) else (
     echo dev token not provisioned - run start.bat or create the backend venv
 )

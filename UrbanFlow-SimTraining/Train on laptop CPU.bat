@@ -7,5 +7,6 @@ echo This runs on the CPU and is slow. Do NOT click inside this window while it 
 echo (clicking pauses it). For the best quality use Google Colab - see README.txt.
 "%PY%" train_sim.py
 echo.
-echo Finished. Now run "Test counting.bat".
+echo Finished. To test this model, open a command window here and type:
+echo    "Test counting.bat" --sha256 [the SHA256 from result\report.txt]
 pause

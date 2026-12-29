@@ -2,7 +2,8 @@
 backend/python/
 backend/.venv/
 frontend/node_modules/
-frontend/dist/
+frontend/dist/*
+!frontend/dist/client/
 frontend/.output/
 .output/
 
@@ -14,6 +15,7 @@ backend/urbanflow_sim_trained.pt
 *.zip
 *.log
 backend/backend.log
+backend/logs/
 
 # Training artifacts & analysis cache
 backend/.analysis_cache/
@@ -22,6 +24,8 @@ VIT_SimTraining/dataset/
 VIT_SimTraining/runs/
 VIT_SimTraining/eval_out*/
 VIT_SimTraining/data.yaml
+VIT_SimTraining_Exact/*
+!VIT_SimTraining_Exact/*.py
 
 # Uploads & reports
 backend/uploads/*
@@ -41,9 +45,28 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Security tokens & temporary files
+# Security tokens & temporary files. Release packages do not rely on this list, see release_packaging.py
+.env
+.env.*
+!.env.example
+.bridge_token*
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+*.ppk
+*.pvk
+*.snk
+*.signing.json
+UrbanFlow-Update*.zip
+UrbanFlow-Update*.manifest.json
+urban_flow_payload.manifest.json
+*-Standalone.manifest.json
+*.zip.partial
 .urban_flow_token
 backend/.urban_flow_token
+.retired_api_tokens
 backend/data/
 *.sqlite3
 *.sqlite3-wal

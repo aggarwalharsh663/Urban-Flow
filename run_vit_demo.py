@@ -14,6 +14,15 @@ BASE = "http://127.0.0.1:8000"
 DEMO_URL = f"{BASE}/#vit-live"
 
 
+def open_demo() -> None:
+    """Open the demo in the browser, signed in with a one-time code (UF-01)."""
+    if str(BACKEND_DIR) not in sys.path:
+        sys.path.insert(0, str(BACKEND_DIR))
+    from session_auth import login_url
+
+    webbrowser.open(login_url(BASE, "vit-live"))
+
+
 def demo_is_running() -> bool:
     try:
         with urllib.request.urlopen(f"{BASE}/vit-sim/urbanflow_bridge.js", timeout=2) as response:
@@ -31,14 +40,14 @@ def port_in_use() -> bool:
 def open_when_ready() -> None:
     for _ in range(240):
         if demo_is_running():
-            webbrowser.open(DEMO_URL)
+            open_demo()
             return
         time.sleep(0.5)
 
 
 def main() -> int:
     if demo_is_running():
-        webbrowser.open(DEMO_URL)
+        open_demo()
         return 0
     if port_in_use():
         print("Port 8000 is already used, most likely by another copy of Urban Flow.")
@@ -53,10 +62,11 @@ def main() -> int:
     import uvicorn
 
     print(f"Urban Flow is starting. The browser opens at {DEMO_URL}")
+    print("Other browsers can sign in with:  python backend\\session_auth.py open --section vit-live")
     print("Keep this window open during the presentation. Close it to stop.")
     if "--no-browser" not in sys.argv:
         threading.Thread(target=open_when_ready, daemon=True).start()
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, log_level="warning", server_header=False)
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, log_level="warning", server_header=False, proxy_headers=False)  # see UF-09 in SECURITY.md
     return 0
 
 

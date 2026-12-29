@@ -12,16 +12,27 @@ if not exist "%TARGET_DIR%" (
     exit /b 1
 )
 
-echo Updating Urban Flow.exe...
-copy /y "%~dp0Urban Flow.exe" "%TARGET_DIR%\Urban Flow.exe" >nul
-
-echo Updating Frontend UI (4-Direction Video ^& Batch Picker)...
-xcopy "%~dp0frontend\dist" "%TARGET_DIR%\frontend\dist" /E /I /Y >nul
-
-echo Updating Video Tracker Backend Engine...
-copy /y "%~dp0backend\services\video_tracker.py" "%TARGET_DIR%\backend\services\video_tracker.py" >nul
-copy /y "%~dp0backend\ipc_worker.py" "%TARGET_DIR%\backend\ipc_worker.py" >nul
-
+REM Files are never copied from here into the installation. The updater that is already installed checks the
+REM signature of the package with its own key, and only then installs it (UF-08).
+set "PACKAGE=%~1"
+if "%PACKAGE%"=="" set "PACKAGE=%~dp0UrbanFlow-Update.zip"
+if not exist "%PACKAGE%" (
+    echo [ERROR] No update package. Put UrbanFlow-Update.zip next to this file, or drop the package on this file.
+    pause
+    exit /b 1
+)
+if not exist "%TARGET_DIR%\updater.exe" (
+    echo [ERROR] This installation has no updater. Please use Urban Flow Setup.exe to get the new version.
+    pause
+    exit /b 1
+)
+start "" /wait "%TARGET_DIR%\updater.exe" "%PACKAGE%"
+if errorlevel 1 (
+    echo.
+    echo [ERROR] The update was not installed. The version you had is still there.
+    pause
+    exit /b 1
+)
 echo.
 echo [SUCCESS] Urban Flow updated successfully!
 echo You can now launch Urban Flow from your desktop shortcut or Urban Flow.exe.

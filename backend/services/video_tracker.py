@@ -13,11 +13,15 @@ video safety bounds verification, and directional traffic demand estimation.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
 import shutil
+import tempfile
+import time
+import threading
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -43,12 +47,19 @@ except Exception:  # scipy is not bundled with the desktop runtime
 
 try:
     from security_config import (
+        InvalidMediaError,
         MAX_VEHICLE_COUNT,
         MAX_VIDEO_DURATION_SECONDS,
         MAX_VIDEO_FRAMES,
         MAX_VIDEO_HEIGHT,
         MAX_VIDEO_WIDTH,
         OperationCancelledError,
+        UPLOAD_RETENTION_HOURS,
+        cached_results,
+        file_time,
+        is_real_folder,
+        result_cache_dir,
+        secure_file_permissions,
         verify_magic_bytes,
     )
     from services.detection import (
@@ -57,21 +68,30 @@ try:
         VEHICLE_CLASSES,
         _available_model_path,
         _get_model,
+        _intersection_over_union,
         _is_duplicate_or_enclosed,
         configure_pytorch_threads,
-        get_inference_lock,
+        model_access,
         get_pytorch_thread_config,
         set_inference_priority,
     )
     from services import detection as _detection
+    from services.worker_threads import Workers
 except ImportError:
     from backend.security_config import (
+        InvalidMediaError,
         MAX_VEHICLE_COUNT,
         MAX_VIDEO_DURATION_SECONDS,
         MAX_VIDEO_FRAMES,
         MAX_VIDEO_HEIGHT,
         MAX_VIDEO_WIDTH,
         OperationCancelledError,
+        UPLOAD_RETENTION_HOURS,
+        cached_results,
+        file_time,
+        is_real_folder,
+        result_cache_dir,
+        secure_file_permissions,
         verify_magic_bytes,
     )
     from backend.services.detection import (
@@ -80,13 +100,15 @@ except ImportError:
         VEHICLE_CLASSES,
         _available_model_path,
         _get_model,
+        _intersection_over_union,
         _is_duplicate_or_enclosed,
         configure_pytorch_threads,
-        get_inference_lock,
+        model_access,
         get_pytorch_thread_config,
         set_inference_priority,
     )
     from backend.services import detection as _detection
+    from backend.services.worker_threads import Workers
 
 LOGGER = logging.getLogger("video_tracker")
 
@@ -99,6 +121,7 @@ MAX_FRAME_WIDTH = 3840
 MAX_FRAME_HEIGHT = 2160
 MAX_INFERENCE_DIMENSION = 1280  # Bounded resolution for YOLO inference (preserves HD details & aspect ratio)
 MAX_INFERENCE_BATCH_SIZE = 16  # Bounded batch size for streaming YOLO inference
+STOP_LINE_FRAMES = 16  # Pictures searched for the zebra crossing. 6 missed more than half of those that 16 found.
 MAX_SAMPLED_FRAMES_PER_CLIP = 180  # Upper bound on sampled frames per clip to prevent unbounded memory
 MAX_TRACKER_TRACKS = 500
 MAX_DISAPPEARED_FRAMES = 3  # Minimum missed samples before a track is retired
@@ -109,18 +132,30 @@ MAX_MATCH_COST = 0.85  # Association cost above which a track/detection pair is 
 MIN_DISPLACEMENT_PX = 25.0  # Pixel threshold to distinguish moving vs stationary vehicles
 
 
-def _env_int(name: str, default: int, lo: int, hi: int) -> int:
-    try:
-        return max(lo, min(hi, int(os.getenv(name, "").strip() or default)))
-    except ValueError:
+def _env_number(kind, name: str, default, lo, hi):
+    """
+    A setting must never keep the backend from starting (FL-2). What is not a number from lo to hi is reported in the
+    log, and the default is used.
+    """
+    text = os.getenv(name, "").strip()
+    if not text:
         return default
+    try:
+        value = kind(text)
+        if lo <= value <= hi:  # not true for NaN
+            return value
+    except ValueError:
+        pass
+    LOGGER.warning("Setting %s is not a number from %s to %s. Using %s.", name, lo, hi, default)
+    return default
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    return _env_number(int, name, default, lo, hi)
 
 
 def _env_float(name: str, default: float, lo: float, hi: float) -> float:
-    try:
-        return max(lo, min(hi, float(os.getenv(name, "").strip() or default)))
-    except ValueError:
-        return default
+    return _env_number(float, name, default, lo, hi)
 
 
 # YOLO input size for video frames (was a fixed 640, which missed small/distant vehicles).
@@ -130,6 +165,17 @@ JUNCTION_VIDEO_SAMPLE_FPS = _env_float("URBANFLOW_JUNCTION_SAMPLE_FPS", 3.0, 0.5
 JUNCTION_VIDEO_MAX_FRAMES = _env_int("URBANFLOW_JUNCTION_MAX_FRAMES", 48, 4, 180)
 
 DIRECTIONS = ("North", "South", "East", "West")
+
+# A motorcycle and a car whose boxes overlap more than this are one vehicle that the model gave two names.
+_SAME_PLACE_IOU = 0.6
+
+
+def _is_same_vehicle(first: dict, second: dict, limits: tuple[float, float] = (0.40, 0.65)) -> bool:
+    """True when two detections in one frame show the same vehicle. A motorcycle in front of a car or an
+    auto-rickshaw lies inside its box, but it is a vehicle of its own unless both boxes nearly coincide (UF-19)."""
+    if (first["class"] == "motorcycle") != (second["class"] == "motorcycle"):
+        return _intersection_over_union(first["box"], second["box"]) > _SAME_PLACE_IOU
+    return _is_duplicate_or_enclosed(first["box"], second["box"], *limits)
 
 
 def validate_decoded_frame(
@@ -146,16 +192,16 @@ def validate_decoded_frame(
     - Rejects frames exceeding maximum dimensions or pixel limits
     """
     if frame is None or not isinstance(frame, np.ndarray):
-        raise ValueError("Corrupt or null decoded frame encountered.")
+        raise InvalidMediaError("Corrupt or null decoded frame encountered.")
     if frame.dtype != np.uint8:
-        raise ValueError(f"Invalid frame dtype '{frame.dtype}': expected uint8.")
+        raise InvalidMediaError(f"Invalid frame dtype '{frame.dtype}': expected uint8.")
     if frame.ndim != 3 or frame.shape[2] != 3:
-        raise ValueError(f"Invalid frame shape {frame.shape}: expected 3-channel BGR.")
+        raise InvalidMediaError(f"Invalid frame shape {frame.shape}: expected 3-channel BGR.")
     h, w = frame.shape[:2]
     if h <= 0 or w <= 0:
-        raise ValueError(f"Invalid decoded frame dimensions ({w}x{h}).")
+        raise InvalidMediaError(f"Invalid decoded frame dimensions ({w}x{h}).")
     if w > max_w or h > max_h or (w * h) > max_pixels:
-        raise ValueError(
+        raise InvalidMediaError(
             f"Decoded frame dimensions ({w}x{h}, {w * h:,} pixels) exceed safety limit "
             f"(max {max_w}x{max_h}, {max_pixels:,} pixels)."
         )
@@ -326,6 +372,31 @@ def load_camera_geometry(direction: Optional[str] = None) -> CameraGeometry:
     return geometry
 
 
+_ZONE_LOCK = threading.Lock()
+
+
+def save_approach_zone(direction: str, points: Optional[list]) -> None:
+    """Store (or with None remove) one camera's counting area, keeping every other setting."""
+    with _ZONE_LOCK:  # one change at a time, otherwise one of two would get lost
+        _save_approach_zone(direction, points)
+
+
+def _save_approach_zone(direction: str, points: Optional[list]) -> None:
+    path = _geometry_config_path()
+    raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if not isinstance(raw, dict):
+        raise ValueError("camera_geometry.json is not a JSON object")
+    section = raw.get(direction)
+    section = dict(section) if isinstance(section, dict) else {}
+    section.pop("approach_zone", None)
+    if points:
+        section["approach_zone"] = [[round(float(x), 4), round(float(y), 4)] for x, y in points]
+    raw[direction] = section
+    if not section:
+        del raw[direction]
+    _write_in_one_step(path, json.dumps(raw, indent=2).encode())
+
+
 def _hungarian(cost: list[list[float]]) -> list[int]:
     """Minimum-cost assignment for an n x m matrix with n <= m. Returns column per row."""
     n, m = len(cost), len(cost[0])
@@ -432,18 +503,18 @@ class VehicleTrack:
     zone_deep_hits: int = 0  # zone sightings well inside the polygon (not on its border)
 
 
-_DEEP_MARGIN = float(os.environ.get('URBANFLOW_ZONE_BORDER_MARGIN', '0.035'))
-_RATIO0 = float(os.environ.get('URBANFLOW_TRACK_SIZE_RATIO', '2.5'))
-_DISTK = float(os.environ.get('URBANFLOW_TRACK_JUMP_LENGTHS', '6'))
+_DEEP_MARGIN = _env_float('URBANFLOW_ZONE_BORDER_MARGIN', 0.035, 0.0, 0.5)
+_RATIO0 = _env_float('URBANFLOW_TRACK_SIZE_RATIO', 2.5, 1.0, 10.0)
+_DISTK = _env_float('URBANFLOW_TRACK_JUMP_LENGTHS', 6.0, 0.1, 100.0)
 _ONE_SIGHTING_OK = os.environ.get('URBANFLOW_ONE_SIGHTING', '1') != '0'
-_MIN_ZONE_HITS = int(os.environ.get('URBANFLOW_MIN_ZONE_HITS', '2'))        # sightings inside the zone needed to count a vehicle
-_ONE_SIGHTING_CONF = float(os.environ.get('URBANFLOW_ONE_SIGHTING_CONF', '0.5'))
+_MIN_ZONE_HITS = _env_int('URBANFLOW_MIN_ZONE_HITS', 2, 1, 100)        # sightings inside the zone needed to count a vehicle
+_ONE_SIGHTING_CONF = _env_float('URBANFLOW_ONE_SIGHTING_CONF', 0.5, 0.0, 1.0)
 _ONE_SIGHTING_ANYWHERE = os.environ.get('URBANFLOW_ONE_SIGHTING_ANYWHERE', '0') != '0'  # allow a single confident sighting in the middle of the clip
-_DETECT_CONF = float(os.environ.get('URBANFLOW_DETECT_CONF', '0.25'))      # detector confidence threshold for video clips
-_MIN_BOX_BASE = float(os.environ.get('URBANFLOW_MIN_BOX_PX', '12'))   # smallest box (at 1280 px width) that is trusted
-_MIN_BOX_FLOOR = int(os.environ.get('URBANFLOW_MIN_BOX_FLOOR', '6'))
-_MIN_SAMPLE_FPS = float(os.environ.get('URBANFLOW_MIN_SAMPLE_FPS', '0'))     # look at least this often (0 = use what the caller asks for)
-_EDGE_ASPECT = float(os.environ.get('URBANFLOW_EDGE_ASPECT', '4.5'))        # widest box shape trusted when the box touches the frame edge (a cut-off vehicle)
+_DETECT_CONF = _env_float('URBANFLOW_DETECT_CONF', 0.25, 0.01, 1.0)      # detector confidence threshold for video clips
+_MIN_BOX_BASE = _env_float('URBANFLOW_MIN_BOX_PX', 12.0, 0.0, 1000.0)   # smallest box (at 1280 px width) that is trusted
+_MIN_BOX_FLOOR = _env_int('URBANFLOW_MIN_BOX_FLOOR', 6, 0, 1000)
+_MIN_SAMPLE_FPS = _env_float('URBANFLOW_MIN_SAMPLE_FPS', 0.0, 0.0, 1000.0)     # look at least this often (0 = use what the caller asks for)
+_EDGE_ASPECT = _env_float('URBANFLOW_EDGE_ASPECT', 4.5, 1.0, 100.0)        # widest box shape trusted when the box touches the frame edge (a cut-off vehicle)
 _TWO_WHEELERS = {"motorcycle", "bicycle", "motorbike", "scooter", "bike"}
 
 
@@ -452,15 +523,32 @@ def _box_area(b) -> float:
 
 
 def _compatible_shapes(tr: "VehicleTrack", det_box, track_label: str, det_label: Optional[str],
-                       elapsed_scale: float = 1.0) -> bool:
-    """Same kind of vehicle (two-wheeler vs. four-wheeler) and a similar apparent size."""
-    if det_label is not None:
+                       elapsed_scale: float = 1.0, overlap: float = 0.0) -> bool:
+    """Same kind of vehicle (two-wheeler vs. four-wheeler) and a similar apparent size. The model sometimes names
+    one vehicle differently from frame to frame: at the same place (`overlap`) it stays one vehicle (FL-1)."""
+    if det_label is not None and overlap <= _SAME_PLACE_IOU:
         if (str(track_label).lower() in _TWO_WHEELERS) != (str(det_label).lower() in _TWO_WHEELERS):
             return False
     ratio = _box_area(det_box) / _box_area(tr.box)
     # Apparent size can only change gradually between two samples (more if samples were missed)
     limit = min(3.3, _RATIO0 + 0.5 * (max(1.0, elapsed_scale) - 1.0))
     return (1.0 / limit) <= ratio <= limit
+
+
+def _distance_to_zone_border(zone: np.ndarray, x: float, y: float, width: float, height: float) -> float:
+    """How far a point inside the counting zone is from its border, without the edges of the picture. Used for standing
+    vehicles: a camera on the traffic light sees the first waiting vehicle at the bottom edge. Vehicles that are still
+    driving into the picture are cut off there and easily mixed up, so they keep the normal rule."""
+    points = zone.astype(np.float64).reshape(-1, 2)
+    near = 0.02 * height
+    best = math.inf
+    for (x1, y1), (x2, y2) in zip(points, np.roll(points, -1, axis=0)):
+        if any(max(abs(a - edge), abs(b - edge)) <= near for a, b, edge in ((x1, x2, 0), (x1, x2, width), (y1, y2, 0), (y1, y2, height))):
+            continue
+        length = (x2 - x1) ** 2 + (y2 - y1) ** 2
+        part = min(1.0, max(0.0, ((x - x1) * (x2 - x1) + (y - y1) * (y2 - y1)) / length)) if length else 0.0
+        best = min(best, math.hypot(x - x1 - part * (x2 - x1), y - y1 - part * (y2 - y1)))
+    return best
 
 
 class CentroidIoUTracker:
@@ -522,7 +610,10 @@ class CentroidIoUTracker:
         # Identity gating: a track never jumps onto a vehicle of a very different size or kind
         # (a near car cannot become a far-away bike), which kept re-labelling distant vehicles
         # as "counted" and made counted vehicles look like they were moving the wrong way.
-        if not _compatible_shapes(tr, det_box, tr.label, self._det_label, scale):
+        sx, sy = px - tr.centroid[0], py - tr.centroid[1]
+        pred_box = [tr.box[0] + sx, tr.box[1] + sy, tr.box[2] + sx, tr.box[3] + sy]
+        iou = compute_iou(pred_box, det_box)
+        if not _compatible_shapes(tr, det_box, tr.label, self._det_label, scale, iou):
             return 999.0
         # A vehicle travels only a few of its own lengths between samples
         if dist > _DISTK * math.sqrt(_box_area(tr.box)) * math.sqrt(scale) + 0.03 * diag:
@@ -530,9 +621,6 @@ class CentroidIoUTracker:
         # Spatial gating (scaled with elapsed time): prevents median / screen-edge jumps
         if dist > min(0.45 * diag, 0.12 * diag * scale) or dx > min(0.40 * w, 0.10 * w * scale):
             return 999.0
-        sx, sy = px - tr.centroid[0], py - tr.centroid[1]
-        pred_box = [tr.box[0] + sx, tr.box[1] + sy, tr.box[2] + sx, tr.box[3] + sy]
-        iou = compute_iou(pred_box, det_box)
         cost = (1.0 - iou) * 0.7 + min(1.0, (dist / diag) * 4.0 / scale) * 0.3
         return cost
 
@@ -685,11 +773,15 @@ class CentroidIoUTracker:
                         tr.zone_first_y = float(contact[1])
                     tr.zone_last_y = float(contact[1])
                     tr.zone_hits += 1
-                    if cv2.pointPolygonTest(self.zone.astype(np.float32).reshape(-1, 1, 2),
-                                            (float(contact[0]), float(contact[1])), True) >= _DEEP_MARGIN * h:
+                    standing = tr.hits >= 2 and math.hypot(*tr.velocity) < slow
+                    border = cv2.pointPolygonTest(self.zone.astype(np.float32).reshape(-1, 1, 2),
+                                                  (float(contact[0]), float(contact[1])), True)
+                    if standing and border < _DEEP_MARGIN * h:
+                        border = _distance_to_zone_border(self.zone, *contact, w, h)
+                    if border >= _DEEP_MARGIN * h:
                         tr.zone_deep_hits += 1
                     tr.zone_conf_max = max(tr.zone_conf_max, tr.confidence)
-                    if tr.hits >= 2 and math.hypot(*tr.velocity) < slow:
+                    if standing:
                         in_zone_queue += 1
             self.zone_queue_samples.append(in_zone_queue)
 
@@ -939,21 +1031,21 @@ def validate_directional_video(path: Path) -> tuple[int, int, float, int, float]
     Returns: (width, height, fps, frame_count, duration)
     """
     if not path.is_file():
-        raise ValueError(f"Video file does not exist: {path.name}")
+        raise InvalidMediaError("Video file does not exist.")
 
     file_size = path.stat().st_size
     if file_size == 0:
-        raise ValueError("Video file is empty (0 bytes).")
+        raise InvalidMediaError("Video file is empty (0 bytes).")
 
     with path.open("rb") as f:
         header = f.read(32)
     ext = path.suffix.lower()
     if not verify_magic_bytes(header, ext):
-        raise ValueError(f"File magic signature does not match {ext} video container. Fake or corrupted file.")
+        raise InvalidMediaError(f"File magic signature does not match {ext} video container. Fake or corrupted file.")
 
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
-        raise ValueError("OpenCV could not open video container. Codec unsupported or corrupted.")
+        raise InvalidMediaError("OpenCV could not open video container. Codec unsupported or corrupted.")
 
     try:
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -962,31 +1054,31 @@ def validate_directional_video(path: Path) -> tuple[int, int, float, int, float]
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         if width <= 0 or height <= 0:
-            raise ValueError("Video contains invalid zero-dimension frames.")
+            raise InvalidMediaError("Video contains invalid zero-dimension frames.")
         if width > 3840 or height > 2160 or (width * height) > MAX_DECODED_PIXELS:
-            raise ValueError(f"Video resolution ({width}x{height}) exceeds safety limit (max 3840x2160 UHD).")
+            raise InvalidMediaError(f"Video resolution ({width}x{height}) exceeds safety limit (max 3840x2160 UHD).")
         if fps <= 0 or fps > 120.0:
-            raise ValueError(f"Invalid frame rate ({fps} fps). Must be between 1 and 120 fps.")
+            raise InvalidMediaError(f"Invalid frame rate ({fps} fps). Must be between 1 and 120 fps.")
         if frame_count <= 0:
-            raise ValueError("Video contains no readable frames.")
+            raise InvalidMediaError("Video contains no readable frames.")
         if frame_count > 7200:
-            raise ValueError(f"Video frame count ({frame_count}) exceeds maximum allowed limit (7200 frames).")
+            raise InvalidMediaError(f"Video frame count ({frame_count}) exceeds maximum allowed limit (7200 frames).")
 
         duration = frame_count / fps
         if duration < MIN_VIDEO_DURATION_SECONDS:
-            raise ValueError(f"Video duration ({duration:.1f}s) is too short. Minimum duration is {MIN_VIDEO_DURATION_SECONDS}s.")
+            raise InvalidMediaError(f"Video duration ({duration:.1f}s) is too short. Minimum duration is {MIN_VIDEO_DURATION_SECONDS}s.")
         if duration > MAX_VIDEO_DURATION_CAP:
-            raise ValueError(f"Video duration ({duration:.1f}s) exceeds maximum 120s limit.")
+            raise InvalidMediaError(f"Video duration ({duration:.1f}s) exceeds maximum 120s limit.")
 
         # Test frame reading at first frame and middle frame to detect container corruption
         ret, frame = cap.read()
         if not ret or frame is None:
-            raise ValueError("Video initial frame decode failed. File is truncated or malformed.")
+            raise InvalidMediaError("Video initial frame decode failed. File is truncated or malformed.")
 
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_count // 2)
         ret, frame = cap.read()
         if not ret or frame is None:
-            raise ValueError("Video middle frame decode failed. File is truncated or corrupted.")
+            raise InvalidMediaError("Video middle frame decode failed. File is truncated or corrupted.")
 
         return width, height, fps, frame_count, duration
     finally:
@@ -1034,6 +1126,7 @@ def _analyse_directional_video_clip_impl(
     infer_conf = min(_DETECT_CONF, 0.14) if is_low_res else _DETECT_CONF
 
     model = _get_model()
+    limits = _detection.overlap_limits(model)
     set_inference_priority()
 
     sample_fps = max(float(sample_fps), _MIN_SAMPLE_FPS)
@@ -1060,7 +1153,7 @@ def _analyse_directional_video_clip_impl(
     if not geometry.approach_zone and geometry.auto_detect_stop_line:
         probe = cv2.VideoCapture(str(video_path))
         try:
-            for idx in np.linspace(0, max(0, frame_count - 1), min(6, max(1, frame_count))).astype(int):
+            for idx in np.linspace(0, max(0, frame_count - 1), min(STOP_LINE_FRAMES, max(1, frame_count))).astype(int):
                 if cancellation_check and cancellation_check():
                     raise OperationCancelledError(f"Video processing cancelled during {norm_dir} analysis.")
                 probe.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
@@ -1077,7 +1170,7 @@ def _analyse_directional_video_clip_impl(
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        raise ValueError(f"Could not open video: {video_path.name}")
+        raise InvalidMediaError("Could not open the video.")
 
     # Concurrency and batch size configuration
     cpu_cores = os.cpu_count() or 4
@@ -1103,7 +1196,8 @@ def _analyse_directional_video_clip_impl(
         # Vectorized batch YOLO inference with PyTorch inference mode (zero autograd tracking memory)
         inference_ctx = torch.inference_mode() if torch is not None else nullcontext()
         with inference_ctx:
-            with get_inference_lock():
+            # Another job may have used the model for a while
+            with model_access(cancellation_check, f"Video processing cancelled during {norm_dir} analysis."):
                 res_chunk = model.predict(
                     curr_batch_frames,
                     verbose=False,
@@ -1168,7 +1262,7 @@ def _analyse_directional_video_clip_impl(
             # Suppress duplicates
             accepted_frame_dets = []
             for cand in sorted(frame_candidates, key=lambda item: item["confidence"], reverse=True):
-                if any(_is_duplicate_or_enclosed(cand["box"], prev["box"]) for prev in accepted_frame_dets):
+                if any(_is_same_vehicle(cand, prev, limits) for prev in accepted_frame_dets):
                     continue
                 accepted_frame_dets.append(cand)
 
@@ -1227,10 +1321,10 @@ def _analyse_directional_video_clip_impl(
         curr_batch_meta.clear()
 
     if sampled_count == 0:
-        raise ValueError("Could not extract any valid sampled frames from the video.")
+        raise InvalidMediaError("Could not extract any valid sampled frames from the video.")
 
     if representative_frame is None:
-        raise ValueError("Could not extract representative frame from the video.")
+        raise InvalidMediaError("Could not extract representative frame from the video.")
 
     summary = tracker.get_summary(duration)
 
@@ -1271,12 +1365,26 @@ def _analyse_directional_video_clip_impl(
 # Result cache: the same video analysed again with the same settings is answered instantly
 # --------------------------------------------------------------------------------------
 _RESULT_CACHE_ON = os.environ.get('URBANFLOW_RESULT_CACHE', '1') != '0'
-_RESULT_CACHE_VERSION = 'v2'
+_RESULT_CACHE_VERSION = 'v4'
 _RESULT_CACHE_MAX_FILES = 400
 
 
-def _result_cache_dir() -> Path:
-    return Path(os.environ.get('URBANFLOW_RESULT_CACHE_DIR', str(Path(__file__).resolve().parent.parent / '.analysis_cache')))
+_CODE_FILES = [Path(__file__).with_name(name) for name in ("video_tracker.py", "detection.py", "stop_line.py", "privacy.py")]
+
+
+def _content_stamp(p: Path) -> str:
+    """What is in the video. Its name is random for each upload, so the same video would never be found by name."""
+    digest = hashlib.sha256()  # hashlib.file_digest needs Python 3.11
+    with open(p, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _settings_stamp() -> str:
+    """Every setting can change a result or its picture, for example the blurring of number plates."""
+    names = sorted(n for n in os.environ if n.upper().startswith(("URBANFLOW_", "URBAN_FLOW_", "YOLO_")) and "TOKEN" not in n.upper())
+    return "|".join(f"{n}={os.environ[n]}" for n in names)
 
 
 def _file_stamp(p: Optional[Path]) -> str:
@@ -1290,24 +1398,47 @@ def _file_stamp(p: Optional[Path]) -> str:
 def _resolved_model_stamp() -> str:
     try:
         try:
-            from services.detection import _available_model_path
+            from services.detection import model_path_in_use
         except ImportError:
-            from backend.services.detection import _available_model_path
-        return _file_stamp(_available_model_path())
+            from backend.services.detection import model_path_in_use
+        return _file_stamp(model_path_in_use())
     except Exception:
         env_p = os.environ.get('YOLO_MODEL_PATH', '')
         return _file_stamp(Path(env_p)) if env_p else 'default-model'
 
 
 def _result_cache_key(video_path: Path, norm_dir: str, sample_fps: float, max_inference_dim: int, batch_size) -> str:
-    import hashlib
     parts = [
-        _RESULT_CACHE_VERSION, _file_stamp(video_path), norm_dir, f"{max(float(sample_fps), _MIN_SAMPLE_FPS):.3f}",
+        _RESULT_CACHE_VERSION, _content_stamp(video_path), _settings_stamp(), *map(_file_stamp, _CODE_FILES), norm_dir, f"{max(float(sample_fps), _MIN_SAMPLE_FPS):.3f}",
         str(max_inference_dim), str(batch_size), _file_stamp(_geometry_config_path()), _resolved_model_stamp(),
         str(VIDEO_INFERENCE_IMGSZ), str(_DEEP_MARGIN), str(_RATIO0), str(_DISTK), str(_ONE_SIGHTING_OK), str(_MIN_ZONE_HITS),
         str(_ONE_SIGHTING_CONF), str(_ONE_SIGHTING_ANYWHERE), str(_DETECT_CONF), str(_MIN_BOX_BASE), str(_MIN_BOX_FLOOR), str(_EDGE_ASPECT),
     ]
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:40]
+
+
+def _write_in_one_step(target: Path, data: bytes) -> None:
+    """Written under a random name first: two jobs with the same video never write into the same file (UF-12)."""
+    handle, name = tempfile.mkstemp(dir=target.parent, prefix="tmp_", suffix=".part")
+    try:
+        with os.fdopen(handle, "wb") as f:
+            f.write(data)
+        os.replace(name, target)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def _is_clip_result(result, norm_dir: str) -> bool:
+    """A damaged or changed cache entry must not become a vehicle count (UF-19, UF-20)."""
+    if not isinstance(result, dict) or result.get("direction") != norm_dir:
+        return False
+    metrics, demand = result.get("metrics"), result.get("effective_demand")
+    return (
+        isinstance(metrics, dict) and isinstance(result.get("detections"), list)
+        and type(demand) is int and 0 <= demand <= MAX_VEHICLE_COUNT
+        and type(metrics.get("unique_vehicles")) is int and metrics["unique_vehicles"] == demand
+    )
 
 
 def analyse_directional_video_clip(
@@ -1324,22 +1455,35 @@ def analyse_directional_video_clip(
     on-disk cache (set URBANFLOW_RESULT_CACHE=0 to turn this off)."""
     use_cache = _RESULT_CACHE_ON and geometry is None
     key = None
+
+    def stop_if_cancelled() -> None:  # a stored answer must not bring a cancelled job back (FM-2)
+        if cancellation_check and cancellation_check():
+            raise OperationCancelledError(f"Video processing cancelled during {direction.capitalize()} analysis.")
+
+    stop_if_cancelled()
     if use_cache:
         try:
             norm_dir = direction.capitalize()
             key = _result_cache_key(Path(video_path), norm_dir, sample_fps, max_inference_dim, batch_size)
-            cdir = _result_cache_dir()
+            stop_if_cancelled()  # reading a large video takes a while
+            cdir = result_cache_dir()
             cfile = cdir / f"{key}.json"
             if cfile.is_file():
                 result = json.loads(cfile.read_text(encoding='utf-8'))
+                if not _is_clip_result(result, norm_dir):
+                    raise ValueError("the entry is not a result of this analysis")
                 jpg = cdir / f"{key}.jpg"
+                # A picture of its own for each job, so that no job writes into a file of another
+                result["annotated_filename"] = f"{Path(video_path).stem}-{norm_dir.lower()}-annotated.jpg"
                 dest = Path(output_dir) / result["annotated_filename"]
-                if jpg.is_file():
+                # Not used after its time either, if the cleanup has not run yet. Being used does not make it live longer.
+                if jpg.is_file() and time.time() - file_time(jpg) < UPLOAD_RETENTION_HOURS * 3600:
                     Path(output_dir).mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(jpg, dest)
-                    os.utime(cfile, None)
                     LOGGER.info("Result cache hit for %s (%s)", norm_dir, Path(video_path).name)
                     return result
+        except OperationCancelledError:
+            raise
         except Exception as exc:  # a broken cache entry must never break an analysis
             LOGGER.warning("Result cache read skipped: %s", exc)
             key = None if key is None else key
@@ -1348,15 +1492,17 @@ def analyse_directional_video_clip(
     )
     if use_cache and key:
         try:
-            cdir = _result_cache_dir()
-            cdir.mkdir(parents=True, exist_ok=True)
+            cdir = result_cache_dir()
+            if not cdir.is_dir():
+                cdir.mkdir(parents=True)
+                secure_file_permissions(cdir)
+            if not is_real_folder(cdir):
+                raise ValueError("the folder is a link, so the cleanup would never empty it")
             src = Path(output_dir) / result["annotated_filename"]
             if src.is_file():
-                shutil.copyfile(src, cdir / f"{key}.jpg")
-                tmp = cdir / f"{key}.json.tmp"
-                tmp.write_text(json.dumps(result), encoding='utf-8')
-                os.replace(tmp, cdir / f"{key}.json")
-                files = sorted(cdir.glob('*.json'), key=lambda f: f.stat().st_mtime)
+                _write_in_one_step(cdir / f"{key}.jpg", src.read_bytes())
+                _write_in_one_step(cdir / f"{key}.json", json.dumps(result).encode())
+                files = sorted((f for f in cached_results() if f.suffix == ".json"), key=file_time)
                 for old in files[:-_RESULT_CACHE_MAX_FILES]:
                     old.unlink(missing_ok=True); (cdir / (old.stem + '.jpg')).unlink(missing_ok=True)
         except Exception as exc:
@@ -1431,7 +1577,7 @@ def analyse_multi_directional_videos(
     Supports partial uploads with graceful fallback: missing directions are assigned
     zero vehicle demand floor (giving minimum green clearance).
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import as_completed, wait
 
     directional_results = {}
     directional_demands = {d: 0 for d in DIRECTIONS}
@@ -1443,7 +1589,10 @@ def analyse_multi_directional_videos(
     provided_approaches = {}
     for d in DIRECTIONS:
         vpath = directional_paths.get(d) or directional_paths.get(d.lower())
-        if vpath and Path(vpath).is_file():
+        if vpath:
+            # A video that was given but is gone must not be reported as an empty road
+            if not Path(vpath).is_file():
+                raise InvalidMediaError(f"The {d} video is no longer available. Please upload it again.")
             provided_approaches[d] = Path(vpath)
         else:
             LOGGER.info("No video provided for approach: %s (Applying baseline minimum floor)", d)
@@ -1468,18 +1617,18 @@ def analyse_multi_directional_videos(
         # Hardware-adaptive concurrency: on dual-core / quad-core edge devices (Core i3/i5 <= 4 cores),
         # throttle to 2 parallel workers to avoid thread thrashing and memory exhaustion.
         workers = min(2, len(provided_approaches)) if cpu_cores <= 4 else min(4, len(provided_approaches))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_dir = {
-                executor.submit(
-                    analyse_directional_video_clip,
-                    path,
-                    d,
-                    output_dir,
-                    sample_fps,
-                    cancellation_check,
-                ): d
-                for d, path in provided_approaches.items()
-            }
+        # When one clip fails, the others stop too. Their result could not be used any more.
+        failed = threading.Event()
+
+        def _stop() -> bool:
+            return failed.is_set() or bool(cancellation_check and cancellation_check())
+
+        executor = Workers(workers, "VideoClip")
+        future_to_dir = {}
+        try:
+            for d, path in provided_approaches.items():
+                future = executor.submit(analyse_directional_video_clip, path, d, output_dir, sample_fps, _stop)
+                future_to_dir[future] = d
             for future in as_completed(future_to_dir):
                 d = future_to_dir[future]
                 res = future.result()
@@ -1489,6 +1638,12 @@ def analyse_multi_directional_videos(
                 combined_detections.extend(res["detections"])
                 total_unique_all_directions += res["metrics"]["unique_vehicles"]
                 annotated_files[d] = res["annotated_filename"]
+        except BaseException:
+            failed.set()
+            for future in future_to_dir:
+                future.cancel()
+            wait(future_to_dir)  # they still use the videos
+            raise
 
     # Primary representative annotated filename (North, or first provided direction)
     primary_annotated = None
@@ -1559,7 +1714,7 @@ def analyse_junction_video(
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         ext_label = video_path.suffix.upper().lstrip(".") or "video"
-        raise ValueError(f"OpenCV could not open this {ext_label} video.")
+        raise InvalidMediaError(f"OpenCV could not open this {ext_label} video.")
 
     tracker: Optional[CentroidIoUTracker] = None
     representative_frame: Optional[np.ndarray] = None
@@ -1568,6 +1723,7 @@ def analyse_junction_video(
     any_grid = False
     sampled = 0
     peak_per_direction = {d: 0 for d in DIRECTIONS}
+    visible: list[list[tuple[Optional[int], str]]] = []  # for each sampled frame: track and position of each vehicle
     frame_w = frame_h = 0
 
     try:
@@ -1575,7 +1731,7 @@ def analyse_junction_video(
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         native_fps = float(capture.get(cv2.CAP_PROP_FPS))
         if frame_count <= 0 or native_fps <= 0:
-            raise ValueError("The video does not contain readable frames.")
+            raise InvalidMediaError("The video does not contain readable frames.")
         duration = frame_count / native_fps
 
         indices = _junction_sample_indices(frame_count, native_fps, sample_fps, max_frames)
@@ -1621,6 +1777,7 @@ def analyse_junction_video(
                 peak_per_direction[d] = max(peak_per_direction[d], per_dir[d])
 
             tracker.update(accepted, f_idx / native_fps, (frame_h, frame_w))
+            visible.append([(det.get("_track_id"), det["direction"]) for det in accepted])
 
             # Keep the busiest frame (ties: the earliest) as the visual summary
             if representative_frame is None or len(accepted) > len(rep_detections):
@@ -1632,7 +1789,7 @@ def analyse_junction_video(
         capture.release()
 
     if sampled == 0 or representative_frame is None or tracker is None:
-        raise ValueError("Could not read any frames from the video.")
+        raise InvalidMediaError("Could not read any frames from the video.")
 
     _cancelled("before counting tracked vehicles")
 
@@ -1648,11 +1805,15 @@ def analyse_junction_video(
             continue
         counts[direction] += 1
         confirmed += 1
-    counts = {d: min(MAX_VEHICLE_COUNT, c) for d, c in counts.items()}
 
-    # Never report fewer vehicles than were visible at the same moment.
-    for d in DIRECTIONS:
-        counts[d] = max(counts[d], peak_per_direction[d])
+    # Never report fewer vehicles than were visible at the same moment. Each one belongs to the approach it
+    # came from, not to the place where it is now: a car that drives through would count twice (UF-19).
+    came_from = {tr.track_id: tr.direction for tr in tracker.all_tracks()}
+    for frame_vehicles in visible:
+        at_once = Counter(came_from.get(track) or position for track, position in frame_vehicles)
+        for d in DIRECTIONS:
+            counts[d] = max(counts[d], at_once[d])
+    counts = {d: min(MAX_VEHICLE_COUNT, c) for d, c in counts.items()}
     total = sum(counts.values())
 
     _cancelled("before writing annotated image")

@@ -2,6 +2,8 @@
  * Loaded only with ?urbanflow=1 (the simulation embedded in the Urban Flow app).
  *   sim -> app : what every signalised approach sees (vehicles, waiting time), light states, network metrics
  *   app -> sim : which approach gets green and for how long, for every junction
+ *   cameras    : each approach has a camera at the traffic light. Its pictures go to the app, which judges
+ *                them; a junction with a camera that cannot be trusted runs on its fixed timer.
  * The simulation enforces minimum green, yellow and all-red itself, and drops back to its
  * fixed timers if the app stops answering.
  */
@@ -14,6 +16,10 @@
   const WINDOW_S = 60;      // rolling metrics window, in simulated seconds
   const LINK_LOST_S = 8;    // real seconds without a command before falling back
   const REPORT_S = 0.6;     // real seconds between reports to the app
+  const CAMERA_M = 30;      // length of the counting area the camera watches behind the stop line
+  const PATROL_S = 1.5;     // real seconds between camera checks (one camera at a time)
+  const GREEN_PATH_M = 220; // junctions this far ahead of an ambulance prepare for it
+  const session = 's' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
 
   document.body.classList.add('uf');
   const css = document.createElement('style');
@@ -34,6 +40,10 @@
   #ufKey i{display:inline-block;width:14px;height:5px;margin-right:5px;vertical-align:middle}
   body:not(.ufFar) #ufKey{display:none}
   .ufTag.on{border-color:var(--g)}
+  .ufTag.fault{border-color:var(--y);box-shadow:0 0 0 2px var(--y)}
+  .ufZone{position:absolute;inset:0;width:100%;height:100%}
+  .ufZone polygon{fill:rgba(255,212,0,.14);stroke:#ffd400;stroke-width:2;vector-effect:non-scaling-stroke}
+  .ufCount{position:absolute;left:10px;top:34px;padding:3px 8px;border-radius:4px;background:#ffd400;color:#111;font:700 13px 'Chakra Petch',sans-serif}
   .ufTag.emg{border-color:var(--r);box-shadow:0 0 0 2px var(--r)}`;
   document.head.appendChild(css);
 
@@ -73,6 +83,154 @@
       cmd: null
     };
   });
+  // The counting area on the ground: this road's own lanes, from the stop line backwards. Parking, footpath,
+  // the opposite side and the other roads are outside it.
+  function countingArea(a) {
+    const left = [], right = [];
+    for (const z of a.zone) {
+      if (z.ahead >= CAMERA_M) break;
+      const e = z.e, lw = e.isSub3 ? 2.85 : E.LW, lo = (e.oneway ? -e.lanes * lw / 2 : 0) - 0.2, hi = (e.oneway ? e.lanes * lw / 2 : e.lanes * lw) + 0.3;
+      const front = z.ahead === 0 ? e.seg + 1 : e.seg, back = Math.max(0, e.seg - (CAMERA_M - z.ahead));
+      for (const s of [front, back]) {
+        const x = e.from.x + e.ux * (e.j0 + s), y = e.from.z + e.uz * (e.j0 + s);
+        left.push([x + e.lx * hi, y + e.lz * hi]); right.push([x + e.lx * lo, y + e.lz * lo]);
+      }
+    }
+    return left.concat(right.reverse());
+  }
+  function lookPoint(a) { // 9 m behind the stop line, following the road
+    for (const z of a.zone) if (z.ahead + z.e.seg >= 9 || z === a.zone[a.zone.length - 1]) {
+      const e = z.e, s = Math.max(0, e.seg - Math.max(0, 9 - z.ahead)), lo = e.oneway ? 0 : e.lanes * E.LW / 2;
+      return [e.from.x + e.ux * (e.j0 + s) + e.lx * lo, e.from.z + e.uz * (e.j0 + s) + e.lz * lo];
+    }
+  }
+  const cameras = [], byEdge = new Map();
+  for (const j of junctions) j.approaches.forEach((a, i) => {
+    a.camera = `${j.id}:${i}`; a.area = countingArea(a); a.look = lookPoint(a); a.fault = null;
+    cameras.push(a); byEdge.set(a.e, a);
+  });
+  const byCamera = new Map(cameras.map(a => [a.camera, a]));
+  const p3 = new THREE.Vector3();
+  const areaOnPicture = (a, cam) => a.area.map(([x, z]) => { p3.set(x, 0.05, z).project(cam); return [(p3.x + 1) / 2, (1 - p3.y) / 2]; });
+  const waitingIn = a => { // the true number inside the counting area, to compare with the camera
+    let n = 0;
+    for (const z of a.zone) for (const lane of z.e.occ) for (const v of lane) if (v.s <= z.e.seg && z.ahead + z.e.seg - v.s <= CAMERA_M) n++;
+    return n;
+  };
+  window.__ufLook = e => byEdge.get(e)?.look;
+  window.__ufCell = (rct, cam) => {
+    const a = byEdge.get(rct.e), svg = rct.el?.querySelector('.ufZone');
+    if (!a || !svg) return;
+    cam.updateMatrixWorld(true);
+    if (!svg.hasAttribute('viewBox')) svg.setAttribute('viewBox', '0 0 1000 1000');
+    svg.firstChild.setAttribute('points', areaOnPicture(a, cam).map(p => p.map(v => (v * 1000).toFixed(1)).join()).join(' '));
+    rct.el.querySelector('.ufCount').textContent = `${waitingIn(a)} waiting on this road`;
+  };
+
+  // One picture from an approach camera. Runs before the frame is drawn, so nothing flickers.
+  const pic = document.createElement('canvas'), pg = pic.getContext('2d');
+  function takePicture(a, w, h) {
+    const r = E.renderer, cam = E.jcCam, keep = camera.position.clone(), strips = [];
+    for (const j of junctions) for (const q of j.approaches) for (const m of q.strips) if (m.visible) { m.visible = false; strips.push(m); }
+    E.faceCam(a.e, cam, a.look); cam.aspect = w / h; cam.updateProjectionMatrix(); cam.updateMatrixWorld(true);
+    const pr = r.getPixelRatio();
+    try {
+      r.setPixelRatio(1); r.setSize(w, h, false);
+      camera.position.copy(cam.position); E.drawVehicles(veh);
+      E.WX.view(cam, 0, 0, w, h, cameras.indexOf(a) + 1);
+      pic.width = w; pic.height = h; pg.filter = 'none'; pg.drawImage(r.domElement, 0, 0, w, h);
+    } finally {
+      camera.position.copy(keep); r.setPixelRatio(pr); r.setSize(innerWidth, innerHeight, false); r.setViewport(0, 0, innerWidth, innerHeight);
+      for (const m of strips) m.visible = true;
+    }
+    return areaOnPicture(a, cam);
+  }
+  // Demonstration faults are put on the picture itself: the app has to notice them, it is not told.
+  function spoil(kind) {
+    const w = pic.width, h = pic.height;
+    if (kind === 'blocked') {
+      const g = pg.createLinearGradient(0, 0, w, h); g.addColorStop(0, '#2a2f26'); g.addColorStop(1, '#343a2f');
+      pg.fillStyle = g; pg.fillRect(0, 0, w, h);
+    } else if (kind === 'dark') { pg.fillStyle = '#030303'; pg.fillRect(0, 0, w, h); }
+    else if (kind === 'blurred') {
+      const c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').drawImage(pic, 0, 0);
+      const b = Math.round(w / 32); // drawn a little larger, because the blur fades out at the edges
+      pg.filter = `blur(${b}px)`; pg.drawImage(c, -2 * b, -2 * b, w + 4 * b, h + 4 * b); pg.filter = 'none';
+    }
+  }
+  const toBlob = q => new Promise(r => pic.toBlob(r, 'image/jpeg', q));
+  let patrol = 0, nextCam = 0, patrolT = 0, busyCam = false, suspects = new Set(), wanted = null;
+  async function checkCamera(a) {
+    const msg = { type: 'camera', session, camera: a.camera, frame_time: +(performance.now() / 1000).toFixed(3), picture: null };
+    if (a.fault === 'frozen' && a.frozen) { msg.frame_time = a.frozen.t; msg.picture = a.frozen.b; }
+    else if (a.fault !== 'offline') {
+      takePicture(a, 480, 270); spoil(a.fault);
+      msg.picture = await toBlob(0.9);
+      if (a.fault === 'frozen') a.frozen = { t: msg.frame_time, b: msg.picture };
+    }
+    post(msg);
+  }
+  async function countPicture(req) {
+    const a = byCamera.get(req.camera);
+    if (!a) return;
+    const zone = takePicture(a, 1280, 720), actual = waitingIn(a);
+    spoil(a.fault);
+    post({ type: 'count', request: req.request, camera: a.camera, zone, actual, picture: await toBlob(0.92) });
+  }
+  function cameraTick(rdt) {
+    patrolT += rdt;
+    if (busyCam || (!wanted && patrolT < PATROL_S)) return;
+    busyCam = true;
+    const done = () => { busyCam = false; };
+    if (wanted) { const w = wanted; wanted = null; countPicture(w).then(done, done); return; }
+    patrolT = 0;
+    // look again at doubtful cameras first, but keep the round through all the others going
+    const doubt = cameras.filter(a => a.fault || suspects.has(a.camera));
+    const a = doubt.length && ++patrol % 4 ? doubt[patrol % doubt.length] : cameras[nextCam++ % cameras.length];
+    checkCamera(a).then(done, done);
+  }
+  function setFault(camera, kind) {
+    const a = byCamera.get(camera);
+    if (a) { a.fault = ['offline', 'frozen', 'blocked', 'dark', 'blurred'].includes(kind) ? kind : null; a.frozen = null; report(); }
+  }
+
+  // Green path: every signalised road the ambulance will use soon, and how far away it still is.
+  function ambulanceRoads() {
+    const roads = new Map();
+    for (const v of veh) {
+      if (v.t.n !== 'ambulance') continue;
+      let e = v.e, d = e.seg - v.s;
+      for (let i = v.ri; e && d < GREEN_PATH_M; ) {
+        if (d >= 0 && byEdge.has(e)) roads.set(e, Math.min(roads.get(e) ?? 1e9, d));
+        const next = v.route[++i];
+        if (!next) break;
+        d += e.j1 + next.j0 + next.seg; e = next;
+      }
+    }
+    return roads;
+  }
+  let amb = null;
+  function sendAmbulance() {
+    if (amb && veh.includes(amb.v)) { E.followVehicle(amb.v); return; }
+    const lights = v => v.route.filter(e => byEdge.has(e)).length, drop = v => { veh.splice(veh.indexOf(v), 1); const l = v.e.occ[v.lane]; l.splice(l.indexOf(v), 1); };
+    let best = null;
+    for (let i = 0; i < 30; i++) {
+      const v = E.spawn(E.VTI.ambulance);
+      if (!v) continue;
+      if (!best || lights(v) > lights(best)) { if (best) drop(best); best = v; } else drop(v);
+      if (lights(best) >= 6) break;
+    }
+    if (!best) return;
+    amb = { v: best, t0: E.getSimT(), lights: lights(best), stopped: 0 };
+    E.followVehicle(best); report();
+  }
+  function ambulanceTick(dt) {
+    if (!amb) return;
+    if (amb.v.v < 0.5) amb.stopped += dt;
+    if (veh.includes(amb.v)) return;
+    post({ type: 'ambulance', done: true, mode, lights: amb.lights, seconds: Math.round(E.getSimT() - amb.t0), stopped: Math.round(amb.stopped) });
+    amb = null; if (E.getMode() === 'follow') overview();
+  }
   const byId = new Map(junctions.map(j => [j.id, j]));
 
   // Queue colour painted on each approach road, so congestion is readable from above.
@@ -104,6 +262,7 @@
     }
   }
 
+  let mode = 'fixed'; // fixed: timers only | watch: the app only suggests | on: the app controls
   let active = false, lost = false, sinceCmd = 0, sinceReport = 0, sampleT = 0;
   let samples = [], measured = 0;
 
@@ -125,12 +284,15 @@
   }
   function resetMetrics() { samples = []; measured = 0; }
 
-  function setActive(on) {
-    if (on === active) return;
-    active = on; lost = false; sinceCmd = 0;
-    if (!on) junctions.forEach(release);
+  function setMode(m) {
+    if (!['fixed', 'watch', 'on'].includes(m) || m === mode) return;
+    const on = m === 'on';
+    mode = m; active = on; lost = false; sinceCmd = 0;
+    if (!on) junctions.forEach(j => { release(j); j.cmd = null; });
     resetMetrics(); drawBanner(); report();
   }
+
+  const setActive = on => setMode(on ? 'on' : 'fixed');
 
   function applyCommands(list) {
     if (!active || !Array.isArray(list)) return;
@@ -138,7 +300,9 @@
     for (const c of list) {
       const j = c && byId.get(c.id);
       if (!j || !Number.isInteger(c.approach) || c.approach < 0 || c.approach >= j.n.ctl.appr.length) continue;
-      engage(j); used++;
+      used++;
+      if (c.mode === 'fixed') { release(j); j.cmd = { fixed: true }; continue; } // a camera here cannot be trusted
+      engage(j);
       const s = j.n.ctl;
       if (s.uf.st === 'G') s.uf.want = c.approach;
       j.cmd = { green: Number(c.green_seconds) || 0, emergency: !!c.emergency };
@@ -146,7 +310,7 @@
     if (used) { sinceCmd = 0; if (lost) { lost = false; resetMetrics(); } }
   }
 
-  function readApproach(a) {
+  function readApproach(a, roads) {
     let vehicles = 0, stopped = 0, wait = 0;
     for (const z of a.zone) for (const lane of z.e.occ) for (const v of lane) {
       const d = z.ahead + z.e.seg - v.s;
@@ -154,7 +318,7 @@
       vehicles++;
       if (v.v < 0.5) { stopped++; wait = Math.max(wait, v.wait); }
     }
-    return { from_deg: Math.round(a.from), vehicles, stopped, wait_seconds: Math.round(wait), emergency: ambNear(a.e), light: sigState(a.e) };
+    return { from_deg: Math.round(a.from), vehicles, stopped, wait_seconds: Math.round(wait), emergency: roads ? roads.has(a.e) : ambNear(a.e), emergency_m: roads?.has(a.e) ? Math.round(roads.get(a.e)) : null, light: sigState(a.e) };
   }
 
   function sample() {
@@ -172,16 +336,21 @@
       trips_per_min: (b.done - a.done) / mins, stuck_per_min: (b.gaveUp - a.gaveUp) / mins };
   }
 
-  function report() {
-    post({
-      type: 'state', active, link_lost: lost, controlled: junctions.filter(j => j.n.ctl.uf).length, total: junctions.length, metrics: metrics(),
+  const direction = a => ['North', 'East', 'South', 'West'][Math.round(a.from / 90) % 4];
+  function snapshot(now = E.getSimT()) {
+    const roads = ambulanceRoads();
+    for (const j of junctions) j.approaches.forEach((a, i) => { if (!(a.greenAt <= now) || (i === j.n.ctl.p && sigState(a.e) === 'G')) a.greenAt = now; });
+    return {
+      type: 'state', session, mode, active, link_lost: lost, controlled: junctions.filter(j => j.n.ctl.uf).length, total: junctions.length, metrics: metrics(),
       junctions: junctions.map(j => {
         const s = j.n.ctl;
         return { id: j.id, name: j.name, current: s.p, phase: s.uf ? s.uf.st : sigState(s.appr[s.p]) === 'R' ? 'A' : sigState(s.appr[s.p]),
-          elapsed: +s.t.toFixed(1), approaches: j.approaches.map(readApproach) };
-      })
-    });
+          elapsed: +s.t.toFixed(1), approaches: j.approaches.map(a => ({ ...readApproach(a, roads), red_seconds: Math.round(now - a.greenAt), camera: a.camera, side: direction(a), demo_fault: a.fault })) };
+      }),
+      ambulance: amb ? { lights: amb.lights, seconds: Math.round(E.getSimT() - amb.t0), stopped: Math.round(amb.stopped) } : null
+    };
   }
+  const report = () => post(snapshot());
 
   const KEY = '<div id="ufKey"><span><i style="background:#33e27a"></i>0-1 stopped</span><span><i style="background:#ffc233"></i>2-4</span><span><i style="background:#ff4b4b"></i>5 or more</span></div>';
   function drawBanner() {
@@ -189,6 +358,7 @@
     const cls = 'panel' + (lost ? ' lost' : active ? ' on' : '');
     const html = lost ? '<div><b>Link to Urban Flow lost</b><span>Lights are back on fixed timers</span></div>'
       : active ? `<div><b>Urban Flow is on</b><span>${n} of ${junctions.length} junctions automated</span></div>`
+        : mode === 'watch' ? '<div><b>Watch only</b><span>Lights stay on fixed timers, Urban Flow only suggests</span></div>'
         : `<div><b>Fixed timers</b><span>${junctions.length} junctions, lights ignore the traffic</span></div>`;
     if (banner.className !== cls) banner.className = cls;
     if (banner._h !== html) { banner._h = html; banner.innerHTML = html.replace(/<\/div>$/, KEY + '</div>'); }
@@ -206,13 +376,13 @@
       j.el.style.transform = `translate(${((v3.x + 1) / 2 * innerWidth).toFixed(1)}px,${((1 - v3.y) / 2 * innerHeight).toFixed(1)}px) translate(-50%,-100%)`;
       const s = j.n.ctl, st = sigState(s.appr[s.p]), left = s.uf ? (j.cmd && st === 'G' ? Math.max(0, Math.ceil(j.cmd.green - s.t)) : null)
         : st === 'G' ? Math.max(0, Math.ceil(greenT(s.appr[s.p]) - s.t)) : null;
-      const near = d < 420, key = st + left + near + !!s.uf + (j.cmd && j.cmd.emergency);
+      const near = d < 420, key = st + left + near + !!s.uf + (j.cmd && j.cmd.fixed) + (j.cmd && j.cmd.emergency);
       if (key === j.key) continue;
       j.key = key;
-      j.el.className = 'ufTag' + (s.uf ? ' on' : '') + (j.cmd && j.cmd.emergency ? ' emg' : '');
+      j.el.className = 'ufTag' + (s.uf ? ' on' : '') + (j.cmd && j.cmd.emergency ? ' emg' : '') + (j.cmd && j.cmd.fixed ? ' fault' : '');
       j.el.children[0].style.background = COL[st];
       j.el.children[1].textContent = left == null ? '' : s.uf && left === 0 ? 'held' : left + 's';
-      j.el.children[2].textContent = near ? j.name.replace(/ jn$/, '') : '';
+      j.el.children[2].textContent = (j.cmd && j.cmd.fixed ? 'camera fault ' : '') + (near ? j.name.replace(/ jn$/, '') : '');
     }
   }
 
@@ -223,9 +393,13 @@
       sinceCmd += rdt;
       if (sinceCmd > LINK_LOST_S) { lost = true; junctions.forEach(release); resetMetrics(); }
     }
+    ambulanceTick(dt); cameraTick(rdt);
     sinceReport += rdt; if (sinceReport >= REPORT_S) { sinceReport = 0; report(); drawBanner(); drawQueues(); }
     drawTags();
   };
+
+  // The campus pauses while it is scrolled out of view, but its cameras must keep working.
+  setInterval(() => { if (window.__simPaused && window.parent !== window) { cameraTick(0.5); report(); } }, 500);
 
   function focus(id) {
     const j = byId.get(id);
@@ -244,7 +418,12 @@
   addEventListener('message', ev => {
     if (ev.origin !== location.origin || ev.source !== window.parent || !ev.data || ev.data.source !== 'urban-flow') return;
     const m = ev.data;
-    if (m.type === 'mode') setActive(!!m.active);
+    if (m.type === 'mode') setMode(m.mode);
+    else if (m.type === 'suspects' && Array.isArray(m.cameras)) suspects = new Set(m.cameras);
+    else if (m.type === 'fault') setFault(m.camera, m.kind);
+    else if (m.type === 'count') wanted = { camera: m.camera, request: m.request };
+    else if (m.type === 'ambulance') sendAmbulance();
+    else if (m.type === 'cameras') { const j = byId.get(m.id); if (j) { E.setCam('juncam'); E.showJunction(j.n); } }
     else if (m.type === 'commands') applyCommands(m.commands);
     else if (m.type === 'focus') focus(m.id);
     else if (m.type === 'overview') overview();
@@ -252,9 +431,8 @@
     else if (m.type === 'hello') { post({ type: 'ready', total: junctions.length }); report(); }
   });
 
-  window.__uf = { setActive, applyCommands, metrics, junctions, focus, overview };
-  // start on Low so signals and traffic stay smooth on laptop graphics; the menu can raise it
-  document.getElementById('qual').value = 'low'; E.setQuality('low');
+  window.__uf = { setMode, snapshot, takePicture, areaOnPicture, waitingIn, cameras, pic, setFault, sendAmbulance, setActive, applyCommands, metrics, junctions, focus, overview };
+  document.getElementById('qual').value = 'high'; E.setQuality('high');   // Medium; index.html falls back to Low by itself on a slow computer
   dispatchEvent(new Event('resize')); // the frame may have changed size while loading
   overview(); drawBanner(); post({ type: 'ready', total: junctions.length });
 })();

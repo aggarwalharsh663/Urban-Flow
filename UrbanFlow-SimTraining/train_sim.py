@@ -51,7 +51,35 @@ def find_weights(name):
     for base in (Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Urban Flow" / "backend", KIT, KIT.parent):
         if (base / p.name).is_file():
             return str(base / p.name)
-    return p.name  # ultralytics downloads it (works on Colab)
+    return p.name  # not here yet
+
+
+# The stock models this script may load. The same checksums are in backend/security_config.py.
+STOCK_SHA256 = {
+    "yolov8n.pt": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36",
+    "yolov8s.pt": "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a",
+    "yolov8m.pt": "5d4a90cdc7a21786cc59cd19778e9eafff836df9e2da32524737c7ee6efe4fe5",
+}
+
+
+def trusted_weights(name, sha256=None):
+    """
+    Path of a model file whose checksum is right. A .pt file can run code when it is loaded, so it is checked first,
+    also after a download (FL-5).
+    """
+    expected = (sha256 or STOCK_SHA256.get(Path(name).name.lower(), "")).strip().lower()
+    if not expected:
+        sys.exit(f"The checksum of {name} is not known here. If you trust the file, add: --model-sha256 <its SHA-256>")
+    path = find_weights(name)
+    if not Path(path).is_file():
+        from ultralytics.utils.downloads import attempt_download_asset
+        path = attempt_download_asset(path)  # only saves the file (works on Colab)
+    if not Path(path).is_file():
+        sys.exit(f"Model not found: {name}")
+    actual = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    if actual != expected:
+        sys.exit(f"{path} is not the expected file and was not loaded.\n  expected {expected}\n  found    {actual}")
+    return str(path)
 
 
 def build_dataset(step_train, step_val):
@@ -110,7 +138,8 @@ def val_metrics(weights, imgsz, device, tag):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model"); ap.add_argument("--imgsz", type=int); ap.add_argument("--epochs", type=int)
+    ap.add_argument("--model"); ap.add_argument("--model-sha256", help="checksum of a --model that is not a stock model")
+    ap.add_argument("--imgsz", type=int); ap.add_argument("--epochs", type=int)
     ap.add_argument("--step", type=int, help="use every Nth video frame for training (1 = all)")
     ap.add_argument("--batch", type=int)
     ap.add_argument("--out", help="folder that keeps training progress (use a Google Drive folder so a disconnect loses nothing)")
@@ -144,7 +173,7 @@ def main():
         model = YOLO(str(last))
         model.train(resume=True)
     else:
-        weights = find_weights(model_name)
+        weights = trusted_weights(model_name, a.model_sha256)
         model = YOLO(weights)
     if not resume:
       model.train(data=str(KIT / "data.yaml"), epochs=epochs, imgsz=imgsz, batch=batch, device=device,
@@ -156,7 +185,7 @@ def main():
     log(f"  training took {(time.time() - t0) / 60:.0f} min")
 
     log("Step 3/4: testing stock model and new model on the held-out junctions ...")
-    stock = val_metrics(find_weights("yolov8m.pt"), imgsz, device, "stock")
+    stock = val_metrics(trusted_weights("yolov8m.pt"), imgsz, device, "stock")
     new = val_metrics(best, imgsz, device, "new")
 
     log("Step 4/4: writing result ...")
@@ -167,7 +196,7 @@ def main():
     (out / "run-backend-sim-trained.bat").write_text(
         "@echo off\r\nREM Starts the Urban Flow backend with the simulation-trained model.\r\n"
         "REM Put this file and urbanflow_sim_trained.pt and geometry_sim.json next to run-backend.bat.\r\n"
-        'cd /d "%~dp0"\r\n'
+        'setlocal\r\ncd /d "%~dp0"\r\n'
         'set "YOLO_MODEL_PATH=%~dp0urbanflow_sim_trained.pt"\r\n'
         f'set "CUSTOM_TRUSTED_MODEL_SHA256={sha}"\r\n'
         'set "URBANFLOW_CAMERA_GEOMETRY=%~dp0geometry_sim.json"\r\n'

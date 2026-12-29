@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import datetime, timezone
 
@@ -29,6 +30,13 @@ DEFAULT_YELLOW_SECONDS = 3
 DEFAULT_ALL_RED_SECONDS = 0
 
 
+def whole_seconds(value, name: str) -> int:
+    """A time in seconds as an int. Text, true/false, nothing, NaN and infinity are refused (UF-22)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a number of seconds.")
+    return int(value)
+
+
 def calculate_green_times(
     counts: dict[str, int],
     green_budget: int = DEFAULT_GREEN_BUDGET,
@@ -45,7 +53,7 @@ def calculate_green_times(
         if val > MAX_VEHICLE_COUNT:
             raise ValueError(f"Vehicle count for {direction} ({val}) exceeds maximum limit ({MAX_VEHICLE_COUNT}).")
 
-    green_budget = max(20, min(600, int(green_budget)))
+    green_budget = max(20, min(600, whole_seconds(green_budget, "green_budget")))
     min_floor = max(5, int(green_budget * 0.10))
     max_cap = min(int(green_budget * 0.65), green_budget - (len(DIRECTIONS) - 1) * min_floor)
 
@@ -113,9 +121,9 @@ def create_signal_plan(
     all_red_seconds: int = DEFAULT_ALL_RED_SECONDS,
 ) -> dict:
     junction_name = sanitize_junction_name(junction_name)
-    cycle_budget = max(40, min(600, int(green_budget)))
-    yellow_seconds = max(1, min(10, int(yellow_seconds)))
-    all_red_seconds = max(0, min(10, int(all_red_seconds)))
+    cycle_budget = max(40, min(600, whole_seconds(green_budget, "green_budget")))
+    yellow_seconds = max(1, min(10, whole_seconds(yellow_seconds, "yellow_seconds")))
+    all_red_seconds = max(0, min(10, whole_seconds(all_red_seconds, "all_red_seconds")))
     clearance_total = (yellow_seconds + all_red_seconds) * len(DIRECTIONS)
     min_green_total = len(DIRECTIONS) * 5
     if cycle_budget < clearance_total + min_green_total:

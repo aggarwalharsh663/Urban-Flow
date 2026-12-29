@@ -1,0 +1,102 @@
+{
+ "date": "26 December 2026",
+ "runs": 10,
+ "minutes": 20,
+ "camera_m": 30,
+ "missed_percent": 15,
+ "loads": [
+  {
+   "name": "Light traffic",
+   "vehicles": 200,
+   "fixed": {
+    "wait_per_trip": 41.066,
+    "trip_seconds": 228.539,
+    "speed_kmh": 18.266,
+    "queue": 35.855,
+    "trips_per_hour": 3150,
+    "gave_up_per_hour": 0,
+    "idle_fuel_l_per_hour": 12.596
+   },
+   "urban_flow": {
+    "wait_per_trip": 19.666,
+    "trip_seconds": 203.938,
+    "speed_kmh": 20.516,
+    "queue": 19.238,
+    "trips_per_hour": 3528,
+    "gave_up_per_hour": 0.6,
+    "idle_fuel_l_per_hour": 6.775
+   },
+   "perfect": {
+    "wait_per_trip": 15.108,
+    "trip_seconds": 195.783,
+    "speed_kmh": 21.052,
+    "queue": 15.412,
+    "trips_per_hour": 3674.4,
+    "gave_up_per_hour": 0,
+    "idle_fuel_l_per_hour": 5.302
+   }
+  },
+  {
+   "name": "Normal traffic",
+   "vehicles": 280,
+   "fixed": {
+    "wait_per_trip": 62.377,
+    "trip_seconds": 261.635,
+    "speed_kmh": 15.995,
+    "queue": 66.602,
+    "trips_per_hour": 3853.8,
+    "gave_up_per_hour": 1.2,
+    "idle_fuel_l_per_hour": 22.801
+   },
+   "urban_flow": {
+    "wait_per_trip": 34.487,
+    "trip_seconds": 230.577,
+    "speed_kmh": 18.103,
+    "queue": 41.552,
+    "trips_per_hour": 4376.1,
+    "gave_up_per_hour": 2.1,
+    "idle_fuel_l_per_hour": 14.125
+   },
+   "perfect": {
+    "wait_per_trip": 26.481,
+    "trip_seconds": 219.44,
+    "speed_kmh": 18.99,
+    "queue": 33.699,
+    "trips_per_hour": 4592.7,
+    "gave_up_per_hour": 0,
+    "idle_fuel_l_per_hour": 11.202
+   }
+  },
+  {
+   "name": "Heavy traffic",
+   "vehicles": 360,
+   "fixed": {
+    "wait_per_trip": 92.959,
+    "trip_seconds": 306.213,
+    "speed_kmh": 13.73,
+    "queue": 108.825,
+    "trips_per_hour": 4237.8,
+    "gave_up_per_hour": 13.8,
+    "idle_fuel_l_per_hour": 37.223
+   },
+   "urban_flow": {
+    "wait_per_trip": 52.055,
+    "trip_seconds": 260.411,
+    "speed_kmh": 16.038,
+    "queue": 71.694,
+    "trips_per_hour": 4979.7,
+    "gave_up_per_hour": 7.2,
+    "idle_fuel_l_per_hour": 23.897
+   },
+   "perfect": {
+    "wait_per_trip": 52.22,
+    "trip_seconds": 257.755,
+    "speed_kmh": 16.252,
+    "queue": 72.387,
+    "trips_per_hour": 5036.7,
+    "gave_up_per_hour": 9.9,
+    "idle_fuel_l_per_hour": 23.822
+   }
+  }
+ ]
+}

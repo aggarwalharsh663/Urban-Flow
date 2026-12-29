@@ -21,7 +21,7 @@ sudo apt-get install -y --no-install-recommends \
 # Install Python dependencies
 echo "Installing Python backend dependencies..."
 python -m pip install --upgrade pip
-pip install -r backend/requirements.txt
+pip install -r backend/requirements-dev.txt
 
 # Install Node / frontend dependencies
 echo "Installing frontend dependencies..."

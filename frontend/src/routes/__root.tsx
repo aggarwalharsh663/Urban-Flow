@@ -339,7 +339,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       {
         name: "description",
         content:
-          "UrbanFlow is an intelligent adaptive traffic signal control system utilizing local computer vision (YOLOv8) to optimize intersection timing, reduce queues, and improve traffic throughput.",
+          "UrbanFlow is a prototype that counts vehicles with local computer vision (YOLOv8) and recommends signal timings for an intersection. It does not control real traffic lights.",
       },
       {
         name: "keywords",

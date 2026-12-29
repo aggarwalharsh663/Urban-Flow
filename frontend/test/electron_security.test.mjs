@@ -177,7 +177,7 @@ assert.equal(isAllowedOrigin('javascript:alert(1)'), false, 'javascript protocol
 console.log('✔ Strict origin and navigation isolation verified');
 
 // Test 13: Protocol handler hostname check enforced in main.cjs
-assert.equal(mainContent.includes("parsedUrl.hostname !== 'urbanflow'"), true, 'main.cjs must strictly validate protocol hostname');
+assert.equal(mainContent.includes("if (!isAllowedOrigin(req.url))"), true, 'main.cjs must strictly validate protocol hostname');
 console.log('✔ Protocol handler hostname validation verified');
 
 // Test 14: Permissions handler denies ambient permission requests

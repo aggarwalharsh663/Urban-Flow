@@ -88,7 +88,14 @@ SPEC = dict(
  g_wagon=dict(L=4.7, W=1.93, H=1.95, r=.4, wb=2.85, fo=.78, nose=1.14, belt=1.22, br=1.23, ws=.98, rf=.68, rr=-2.12, re=-2.24, vtl=1, clad=1, front='slats', rim='black', boxy=1, spare=1),
  black_scorpio_n=dict(L=4.66, W=1.92, H=1.87, r=.38, wb=2.75, fo=.85, nose=1.1, belt=1.2, br=1.24, ws=1.02, rf=.4, rr=-2.0, re=-2.22, vtl=1, rails=1, clad=1, front='slats', rim='bicolor'),
  defender=dict(L=4.7, W=1.98, H=1.95, r=.4, wb=2.95, fo=.8, nose=1.12, belt=1.19, br=1.22, ws=1.02, rf=.68, rr=-2.12, re=-2.22, vtl=1, clad=1, front='slim', rim='black', boxy=1, spare=1, roof=BLACK),
- thar=dict(L=3.98, W=1.82, H=1.84, r=.4, wb=2.45, fo=.72, nose=1.07, belt=1.19, br=1.22, ws=.82, rf=.5, rr=-1.7, re=-1.84, vtl=1, clad=1, front='slats', rim='black', boxy=1, spare=1, roof=BLACK, two=1))
+ thar=dict(L=3.98, W=1.82, H=1.84, r=.4, wb=2.45, fo=.72, nose=1.07, belt=1.19, br=1.22, ws=.82, rf=.5, rr=-1.7, re=-1.84, vtl=1, clad=1, front='slats',rim='black', boxy=1, spare=1, roof=BLACK, two=1),
+ compact_suv=dict(L=3.99, W=1.79, H=1.62, r=.335, wb=2.5, fo=.78, nose=.96, belt=1.06, br=1.13, ws=.8, rf=.05, rr=-1.45, re=-1.86, vtl=1, rails=1, clad=1, front='slim', rim='bicolor', roof=BLACK),
+ ev_hatch=dict(L=3.77, W=1.74, H=1.57, r=.31, wb=2.4, fo=.7, nose=.88, belt=1.0, br=1.08, ws=.86, rf=.08, rr=-1.38, re=-1.76, vtl=1, front='slim', rim='bicolor'),
+ compact_sedan=dict(L=3.99, W=1.73, H=1.5, r=.3, wb=2.45, fo=.76, nose=.84, belt=.98, br=1.03, ws=.88, rf=.06, rr=-.95, re=-1.42, deck=1.05, front='chrome'),
+ estate=dict(L=4.6, W=1.8, H=1.49, r=.33, wb=2.7, fo=.88, nose=.8, belt=.95, br=1.02, ws=.95, rf=.08, rr=-1.75, re=-2.12, vtl=1, rails=1, front='slim', rim='bicolor'),
+ family_van=dict(L=4.4, W=1.74, H=1.9, r=.31, wb=2.68, fo=.72, nose=1.02, belt=1.1, br=1.12, ws=1.42, rf=.86, rr=-1.98, re=-2.12, vtl=1, front='bar', rim='steel', boxy=1),
+ pickup=dict(L=4.95, W=1.86, H=1.8, r=.38, wb=3.0, fo=.92, nose=1.06, belt=1.14, br=1.17, ws=1.18, rf=.42, rr=-.42, re=-.7, deck=1.16, clad=1, front='slats', rim='black', bed=1),
+ taxi=dict(L=3.99, W=1.73, H=1.5, r=.3, wb=2.45, fo=.76, nose=.84, belt=.98, br=1.03, ws=.88, rf=.06, rr=-.95, re=-1.42, deck=1.05, front='bar', rim='steel', roof=0xf0b414, sign=1))
 
 def car(k, s):
     L2, W, H, r = s['L'] / 2, s['W'], s['H'], s['r']; gy = r * .62; boxy = s.get('boxy', 0)
@@ -120,13 +127,13 @@ def car(k, s):
             if len(q) > 2: F.append(tuple(q))
     ra = r + (.075 if s.get('clad') else .05)
     cuts = [(sx * (W / 2 - .27) if sx > 0 else -W, W if sx > 0 else -(W / 2 - .27), r + .01, zz, ra) for sx in (1, -1) for zz in (zf, zr)]
-    BV, BF = solidify_mesh(V, F, 1, cuts); A = []; Bk = []
+    BV, BF = solidify_mesh(V, F, 2, cuts); A = []; Bk = []   # two smoothing steps: no visible edges in the reflections
     for f in BF:
         c = BV[list(f)].mean(0); inside = any(math.hypot(c[1] - r - .01, c[2] - zz) < ra + .004 for zz in (zf, zr)) and abs(c[0]) > W / 2 - .3
         (Bk if inside or c[1] < gy + .012 else A).append(f)
     def sub(FF):
         ids = sorted({i for f in FF for i in f}); mp = {a: b for b, a in enumerate(ids)}; return BV[ids], [tuple(mp[i] for i in f) for f in FF]
-    body = k.add('paint', *sub(A), ang=32)
+    body = k.add('paint', *sub(A), ang=40)
     if Bk: k.add('mat', *sub(Bk), 0x0a0b0c)
     # greenhouse: glass, pillars and roof as one curved shell
     gb = W * (.455 if boxy else .44); gt = W * (.425 if boxy else .355); rf, rr = s['rf'], s['rr']
@@ -220,13 +227,13 @@ def car(k, s):
     if fr == 'kidney':
         for sx in (-1, 1): sk.patch('metal', 'front', [(sx * .025, y0 - .06), (sx * .3, y0 - .04), (sx * .28, y1 + .02), (sx * .025, y1 + .02)], CHROME, .006, 5, 4, rnd=.3); sk.patch('mat', 'front', [(sx * .045, y0 - .04), (sx * .28, y0 - .025), (sx * .262, y1), (sx * .045, y1)], BLACK, .012, 5, 4, rnd=.3)
     elif fr in ('chrome', 'slats', 'slim'):
-        g0 = y0 - (.2 if fr != 'slim' else .13); sk.patch('mat', 'front', [(-gx * .8, g0), (gx * .8, g0), (gx, g1), (-gx, g1)], BLACK, .005, 10, 4)
+        g0 = y0 - (.2 if fr != 'slim' else .13); sk.patch('mat', 'front', [(-gx * .8, g0), (gx * .8, g0), (gx, g1), (-gx, g1)], BLACK, .009, 16, 7)
         if fr == 'slats':
             for i in range(-3, 4): x = i * gx * .25; sk.patch('metal', 'front', [(x - .016, g0 + .025), (x + .016, g0 + .025), (x + .018, g1 - .02), (x - .018, g1 - .02)], CHROME, .014, 1, 4)
         else:
             for i in range(3 if fr == 'chrome' else 2): y = lerp(g1 - .015, g0 + .03, i / (2 if fr == 'chrome' else 1)); sk.patch('metal', 'front', [(-gx * .86, y - .009), (gx * .86, y - .009), (gx * .86, y + .009), (-gx * .86, y + .009)], CHROME, .014, 10, 1)
-    else: sk.patch('mat', 'front', [(-gx, g0 + .035), (gx, g0 + .035), (gx, g1 - .03), (-gx, g1 - .03)], BLACK, .005, 10, 2); sk.patch('metal', 'front', [(-gx, g1 - .05), (gx, g1 - .05), (gx, g1 - .034), (-gx, g1 - .034)], CHROME, .012, 10, 1)
-    sk.patch('mat', 'front', [(-w * .5, gy + .1), (w * .5, gy + .1), (w * .56, gy + .27), (-w * .56, gy + .27)], BLACK, .005, 10, 3)
+    else: sk.patch('mat', 'front', [(-gx, g0 + .035), (gx, g0 + .035), (gx, g1 - .03), (-gx, g1 - .03)], BLACK, .009, 16, 7); sk.patch('metal', 'front', [(-gx, g1 - .05), (gx, g1 - .05), (gx, g1 - .034), (-gx, g1 - .034)], CHROME, .012, 10, 1)
+    sk.patch('mat', 'front', [(-w * .5, gy + .1), (w * .5, gy + .1), (w * .56, gy + .27), (-w * .56, gy + .27)], BLACK, .009, 16, 7)
     sk.patch('mat', 'rear', [(-w * .78, gy + .06), (w * .78, gy + .06), (w * .84, gy + .2), (-w * .84, gy + .2)], TRIM, .006, 12, 3)
     if s.get('clad'): sk.patch('metal', 'front', [(-w * .4, gy + .05), (w * .4, gy + .05), (w * .44, gy + .11), (-w * .44, gy + .11)], 0x9ba0a5, .012, 8, 2)
     tg = tail - (.5 if s.get('vtl') else .3)
@@ -242,9 +249,14 @@ def car(k, s):
     for x in (-.32, .2): sg.line('front', [(x, belt + .03), (x + .42, belt + .07)], .016, off=.014)
     if s.get('spare'):
         y = lerp(gy, br, .66); P = [(.0, r * .6), (.02, r * .82), (.06, r * .97), (.16, r), (.22, r * .95)]; k.grid('mat', [[(math.cos(a) * pr, y + math.sin(a) * pr, -L2 - .22 + px) for a in np.linspace(0, 2 * PI, 25)] for px, pr in [(0, .001)] + P], TRIM, ang=40)
+    if s.get('sign'): k.box('glow', .42, .11, .13, 0, H + .055, lerp(rf, rr, .35), 0xf4e6a0, bev=.02); k.box('mat', .46, .03, .16, 0, H - .005, lerp(rf, rr, .35), BLACK, bev=.01)
+    if s.get('bed'):   # soft cover over the load bed, with its frame and tailgate edge
+        zb0, zb1 = re_ - .22, -L2 + .16; sk.patch('mat', 'top', [(-W * .4, zb1), (W * .4, zb1), (W * .4, zb0), (-W * .4, zb0)], 0x15171a, .02, 10, 14, rnd=.04)
+        for q in np.linspace(zb1 + .3, zb0 - .3, 4): sk.line('top', [(-W * .39, q), (W * .39, q)], .02, 0x24272b, off=.028)
+        k.tube('mat', [(-W * .36, H - .3, rr - .1), (-W * .34, H + .02, rr + .02), (W * .34, H + .02, rr + .02), (W * .36, H - .3, rr - .1)], .03, BLACK, 8)
     if s['front'] == 'kidney' or two:
         for sx in (-1, 1): k.tube('metal', [(sx * w * .55, gy + .07, -L2 + .1), (sx * w * .55, gy + .07, -L2 - .03)], .042, CHROME, 10)
-    return dict(L=s['L'], W=W, belt=belt)
+    return dict(L=s['L'], W=W, belt=belt, r=r, zf=round(zf, 4), zr=round(zr, 4))
 
 # ------------------------------------------------------------------ box-section vehicles
 def shell(stations, ny=2, exp=5.0, seg=28):
@@ -400,7 +412,7 @@ BUILD = {n: (lambda k, s=s: car(k, s)) for n, s in SPEC.items()}; BUILD.update(c
 models = {}; x = 0
 for name, fn in BUILD.items():
     if only and name not in only: continue
-    k = Kit(); meta = fn(k); slots, objs = finish(k, name, body_len=meta['L'], body_w=meta['W'], belt=meta['belt']); models[name] = (slots, meta)
+    k = Kit(); meta = fn(k); slots, objs = finish(k, name, fine=.42 if name in SPEC else 1.0, body_len=meta['L'], body_w=meta['W'], belt=meta['belt']); models[name] = (slots, meta)
     hi = sum(len(r['hi'][1]) // 3 for r in slots.values()); lo = [sum(len(r[q][1]) // 3 for r in slots.values() if q in r) for q in ('lo', 'far')]; print('BUILT', name, 'tris', hi, lo, flush=True)
     em = bpy.data.objects.new(name, None); bpy.context.collection.objects.link(em)
     for o in objs: o.parent = em

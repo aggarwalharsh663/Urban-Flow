@@ -5,118 +5,84 @@
 # Any additions, modifications, or contributed files to this project automatically
 # and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
 
-# Urban Flow - Build Standalone ZIP Package
-import subprocess
+# Urban Flow - Build Standalone ZIP Package from the checked payload of build_setup_exe.py
+import argparse
+import os
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
+import release_packaging
+import windows_signing
+
 WORK_DIR = Path(__file__).resolve().parent
-PAYLOAD_ZIP = WORK_DIR / "urban_flow_payload.zip"
-APP_DIR = Path(r"C:\Users\HARSH AGGARWAL\AppData\Local\Programs\Urban Flow")
-OUT_ZIP = Path(r"C:\Users\HARSH AGGARWAL\OneDrive\Desktop\Urban-Flow-v1.0-Standalone.zip")
-
-print("Ensuring binaries are unblocked before standalone packaging...")
-safe_work = str(WORK_DIR).replace("'", "''")
-sign_script = f"""
-$targets = @(
-    '{safe_work}\\backend\\python\\python.exe',
-    '{safe_work}\\backend\\python\\pythonw.exe',
-    '{safe_work}\\Urban Flow.exe',
-    '{safe_work}\\updater.exe'
+PREFIX = "Urban-Flow/"
+# These come from the project folder again, in case they changed after the payload was built
+LATEST = (
+    "Run Urban Flow.bat", "Create Desktop Shortcut.bat", "README.txt", "Urban Flow.vbs", "Urban Flow.bat",
+    "Urban Flow.exe", "launch_app.py", "setup_form.cs",
 )
-foreach ($t in $targets) {{
-    if (Test-Path $t) {{
-        Unblock-File -Path $t -ErrorAction SilentlyContinue
-    }}
-}}
-$now = Get-Date
-$cert = Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object {{
-    $_.HasPrivateKey -and ($_.Issuer -ne $_.Subject) -and ($_.NotAfter -gt $now) -and ($_.NotBefore -le $now)
-}} | Select-Object -First 1
-if ($cert) {{
-    $customTargets = @(
-        '{safe_work}\\Urban Flow.exe',
-        '{safe_work}\\updater.exe'
-    )
-    foreach ($t in $customTargets) {{
-        if (Test-Path $t) {{
-            $sig = Set-AuthenticodeSignature -FilePath $t -Certificate $cert
-            if ($sig.Status -ne 'Valid') {{
-                Write-Warning "Signature status for $($t): $($sig.StatusMessage)"
-            }}
-        }}
-    }}
-}}
-"""
-res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", sign_script], capture_output=True, text=True)
-if res.stdout and res.stdout.strip():
-    print(res.stdout.strip())
-if res.stderr and res.stderr.strip():
-    print(res.stderr.strip(), file=sys.stderr)
-if res.returncode != 0:
-    print(f"Warning: Standalone pre-packaging signing script exited with code {res.returncode}", file=sys.stderr)
 
-print("Reading source payload...")
-if not PAYLOAD_ZIP.is_file():
-    print(f"Error: {PAYLOAD_ZIP} not found.")
-    sys.exit(1)
 
-override_names = {
-    "Run Urban Flow.bat",
-    "Create Desktop Shortcut.bat",
-    "README.txt",
-    "Urban Flow.vbs",
-    "Urban Flow.bat",
-    "Urban Flow.exe",
-    "launch_app.py",
-    "frontend/electron/main.cjs",
-    "setup_form.cs"
-}
+def default_output() -> Path:
+    for folder in (Path.home() / "OneDrive" / "Desktop", Path.home() / "Desktop"):
+        if folder.is_dir():
+            return folder / "Urban-Flow-v1.0-Standalone.zip"
+    return WORK_DIR / "Urban-Flow-v1.0-Standalone.zip"
 
-TMP_ZIP = OUT_ZIP.with_suffix('.tmp')
-if TMP_ZIP.exists():
-    try: TMP_ZIP.unlink()
-    except Exception: pass
 
-with zipfile.ZipFile(PAYLOAD_ZIP, "r") as in_zf, zipfile.ZipFile(TMP_ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as out_zf:
-    total = len(in_zf.infolist())
-    for i, info in enumerate(in_zf.infolist()):
-        if info.filename in override_names:
-            continue
-        arcname = "Urban-Flow/" + info.filename
-        content = in_zf.read(info.filename)
-        out_zf.writestr(arcname, content)
-        if (i + 1) % 2500 == 0 or (i + 1) == total:
-            print(f"Packaged {i + 1}/{total} files...")
+def build(payload: Path, output: Path, work_dir: Path = WORK_DIR, production: bool = False) -> None:
+    """Unpack the checked payload to a temporary folder and package it again below Urban-Flow/.
+    production: the programs stay the signed ones of the payload, those of the project folder are not signed."""
+    current = release_packaging.collect(work_dir)
+    if current.problems:
+        raise release_packaging.ReleaseBlocked(current.problems)
+    release_packaging.verify_archive(payload)
+    with tempfile.TemporaryDirectory(prefix="urbanflow-release-") as folder:
+        unpacked = Path(folder).resolve()
+        with zipfile.ZipFile(payload) as archive:
+            archive.extractall(unpacked)
+        files, origin = {}, {}
+        for path in unpacked.rglob("*"):
+            rel = path.relative_to(unpacked).as_posix()
+            if path.is_file() and rel != release_packaging.MANIFEST_NAME:
+                files[rel], origin[rel] = path, unpacked
+        for rel, path in current.files.items():
+            if production and rel in windows_signing.OWN_BINARIES:
+                continue
+            # main.cjs needs the other files of its folder, so all of them are replaced together
+            if rel in LATEST or rel.startswith("frontend/electron/"):
+                files[rel], origin[rel] = path, Path(work_dir).resolve()
+        release_packaging.build_archive(output, files, origin, prefix=PREFIX)
 
-    # Ensure top-level launcher batch, vbs, and python files are in Urban-Flow root
-    root_files = [
-        "Run Urban Flow.bat",
-        "Create Desktop Shortcut.bat",
-        "README.txt",
-        "Urban Flow.vbs",
-        "Urban Flow.bat",
-        "Urban Flow.exe",
-        "launch_app.py"
-    ]
-    for fname in root_files:
-        fpath = WORK_DIR / fname if (WORK_DIR / fname).is_file() else (APP_DIR / fname)
-        if fpath.is_file():
-            out_zf.write(fpath, arcname=f"Urban-Flow/{fname}")
-            print(f"Added {fname}")
 
-    # Ensure latest internal modules are also updated
-    for internal_path in ["frontend/electron/main.cjs", "setup_form.cs"]:
-        fpath = WORK_DIR / internal_path if (WORK_DIR / internal_path).is_file() else (APP_DIR / internal_path)
-        if fpath.is_file():
-            out_zf.write(fpath, arcname=f"Urban-Flow/{internal_path}")
-            print(f"Added latest {internal_path}")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build the standalone ZIP of Urban Flow")
+    parser.add_argument("--payload", type=Path, default=WORK_DIR / "urban_flow_payload.zip")
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--production", action="store_true", help="signed release, needs a payload made with --production")
+    args = parser.parse_args()
+    if not args.payload.is_file():
+        sys.exit(f"Error: {args.payload.name} not found. Run build_setup_exe.py --rebuild-zip first.")
+    output = args.out or default_output()
+    records = []
+    try:
+        if args.production:
+            publisher = os.environ.get("URBAN_FLOW_SIGN_PUBLISHER", "").strip()  # nothing is signed here, only checked
+            windows_signing.verify([args.payload], publisher)
+        build(args.payload, output, production=args.production)
+        if args.production:
+            try:
+                records = windows_signing.verify([output], publisher, PREFIX)
+            except windows_signing.SigningError:
+                output.unlink()
+                raise
+        windows_signing.write_report(output, records)
+    except (release_packaging.ReleaseBlocked, windows_signing.SigningError) as blocked:
+        sys.exit(f"{blocked}\nNo standalone ZIP was built.")
+    print(f"SUCCESS: Created {output.name} ({output.stat().st_size / (1024 * 1024):.1f} MB)")
 
-if OUT_ZIP.exists():
-    try: OUT_ZIP.unlink()
-    except Exception: pass
-TMP_ZIP.replace(OUT_ZIP)
 
-size_mb = OUT_ZIP.stat().st_size / (1024 * 1024)
-print(f"SUCCESS: Created {OUT_ZIP.name} ({size_mb:.1f} MB)")
+if __name__ == "__main__":
+    main()
