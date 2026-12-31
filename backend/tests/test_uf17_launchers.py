@@ -224,9 +224,13 @@ def test_windows_launcher_does_not_recommend_a_downloaded_installer():
 
 
 def test_campus_simulation_is_not_offered_to_the_network():
-    text = (ROOT / "vit_sim/start.bat").read_text(encoding="utf-8")
-    servers = re.findall(r"-m http\.server.*", text)
-    assert servers and all("--bind 127.0.0.1" in s for s in servers) and ".listen(8080,'127.0.0.1')" in text
+    start_bat = (ROOT / "vit_sim/start.bat").read_text(encoding="utf-8")
+    launch_py = (ROOT / "vit_sim/launch.py").read_text(encoding="utf-8")
+    launch_cjs = (ROOT / "vit_sim/launch.cjs").read_text(encoding="utf-8")
+    assert "0.0.0.0" not in start_bat + launch_py + launch_cjs
+    assert "launch.py" in start_bat and "launch.cjs" in start_bat
+    assert "('127.0.0.1',0)" in launch_py or "('127.0.0.1', 0)" in launch_py
+    assert ".listen(0,'127.0.0.1'" in launch_cjs or ".listen(0, '127.0.0.1'" in launch_cjs
 
 
 # --- launch_app.py ---
