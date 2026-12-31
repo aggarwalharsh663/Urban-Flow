@@ -70,6 +70,8 @@ try:
         _get_model,
         _intersection_over_union,
         _is_duplicate_or_enclosed,
+        canonical_vehicle_label,
+        class_ids_for_model,
         configure_pytorch_threads,
         model_access,
         get_pytorch_thread_config,
@@ -102,6 +104,8 @@ except ImportError:
         _get_model,
         _intersection_over_union,
         _is_duplicate_or_enclosed,
+        canonical_vehicle_label,
+        class_ids_for_model,
         configure_pytorch_threads,
         model_access,
         get_pytorch_thread_config,
@@ -1201,7 +1205,7 @@ def _analyse_directional_video_clip_impl(
                 res_chunk = model.predict(
                     curr_batch_frames,
                     verbose=False,
-                    classes=DETECTION_CLASS_IDS,
+                    classes=class_ids_for_model(model),
                     conf=infer_conf,
                     imgsz=VIDEO_INFERENCE_IMGSZ,
                     batch=len(curr_batch_frames),
@@ -1217,20 +1221,8 @@ def _analyse_directional_video_clip_impl(
                 conf = float(b.conf[0].item())
                 box = [int(v) for v in b.xyxy[0].tolist()]
 
-                # Avoid pedestrians (class 0)
-                if cls_id == 0:
-                    continue
-
-                # Only count road vehicles. COCO "cell phone" (67) is how YOLO often labels a
-                # car seen from directly above, so it is treated as a car only for overhead
-                # (near-square) cameras and discarded for street-level cameras.
-                if cls_id == 67:
-                    if not is_overhead:
-                        continue
-                    label = "car"
-                elif raw_label in VEHICLE_CLASSES:
-                    label = raw_label
-                else:
+                label = canonical_vehicle_label(cls_id, raw_label, model=model, is_overhead=is_overhead)
+                if label is None:
                     continue
 
                 # Distant background is no longer dropped here: a vehicle first seen near the

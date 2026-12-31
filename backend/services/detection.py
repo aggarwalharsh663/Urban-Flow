@@ -44,10 +44,13 @@ except ImportError:
 
 logger = logging.getLogger("urban_flow.detection")
 
+# Verified Stage 1 YOLOv8s 6-class model (Baseline A: P=84.8%, R=78.6%, mAP50=87.0% @640 / 87.5% @832 on RTX 5060 val).
+STAGE1_MODEL_FILE = "urbanflow_stage1_v8s.pt"
 # Trained with 5,000 pictures of real Bengaluru cameras. On 260 others it found 87 % of the vehicles.
 INDIA_MODEL_FILE = "urbanflow_india.pt"
-# Real cameras and photos: the India model, then the standard models. They find more there than the simulation models.
+# Real cameras and photos: the 6-class Stage 1 model first, then the COCO-mapped India model and standard models.
 MODEL_FILES = (
+    STAGE1_MODEL_FILE,
     INDIA_MODEL_FILE,
     "yolov8s.pt",
     "yolov8n.pt",
@@ -60,14 +63,32 @@ VIT_MODEL_FILE = "urbanflow_vit_weather.pt"
 VIT_CONFIDENCE = 0.15
 VIT_MAX_OVERLAP = 0.55
 VIT_MAX_ENCLOSED = 0.90
-# The settings with which the India model was measured. Its motorcycle boxes include the rider.
+# The settings with which the India / Stage 1 models were measured. Their two-wheeler boxes include the rider.
 INDIA_CONFIDENCE = 0.25
 INDIA_MAX_OVERLAP = 0.55
 INDIA_MAX_ENCLOSED = 0.90
-VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck"}
+VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "auto_rickshaw", "bicycle"}
 # COCO class IDs: 0: person, 2: car, 3: motorcycle, 5: bus, 7: truck, 67: cell phone
 DETECTION_CLASS_IDS = [0, 2, 3, 5, 7, 67]
 VEHICLE_CLASS_NUMBERS = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+# Exact Stage 1 6-class taxonomy (UrbanFlow UVH-26 6-class)
+STAGE1_CLASS_NAMES = {
+    0: "two_wheeler",
+    1: "car",
+    2: "auto_rickshaw",
+    3: "bus",
+    4: "truck",
+    5: "cycle",
+}
+STAGE1_CLASS_IDS = [0, 1, 2, 3, 4, 5]
+STAGE1_CANONICAL_LABELS = {
+    "two_wheeler": "motorcycle",
+    "car": "car",
+    "auto_rickshaw": "auto_rickshaw",
+    "bus": "bus",
+    "truck": "truck",
+    "cycle": "bicycle",
+}
 CHOSEN_MODEL_MISSING = "The model file chosen with YOLO_MODEL_PATH was not found. No other model is used instead."
 DIRECTIONS = ("North", "South", "East", "West")
 
@@ -440,8 +461,10 @@ def _load_verified_model(model_path: Path):
 
     model = YOLO(str(model_path))
     names = getattr(model, "names", None)
+    is_stage1 = isinstance(names, dict) and names == STAGE1_CLASS_NAMES
     known = {n: names[n] for n in VEHICLE_CLASS_NUMBERS if n in names} if isinstance(names, dict) else None
-    if known is not None and (not known or any(VEHICLE_CLASS_NUMBERS[n] != name for n, name in known.items())):
+    is_coco = known is not None and bool(known) and all(VEHICLE_CLASS_NUMBERS[n] == name for n, name in known.items())
+    if isinstance(names, dict) and not (is_stage1 or is_coco):
         # Counting picks the classes by number: another order would give wrong counts without any error.
         raise ModelUnavailableError(f"The model '{model_path.name}' does not use the vehicle classes this app counts.")
     return model
@@ -471,7 +494,7 @@ def _do_warmup() -> bool:
             model.predict(
                 [dummy] * 4,
                 verbose=False,
-                classes=DETECTION_CLASS_IDS,
+                classes=class_ids_for_model(model),
                 conf=0.25,
                 imgsz=640,
                 batch=4,
@@ -550,9 +573,35 @@ def _uses_vit_model(model=None) -> bool:
     return path is not None and path.name == VIT_MODEL_FILE
 
 
+def _is_stage1_6class_model(model=None) -> bool:
+    target = model if model is not None else _model
+    names = getattr(target, "names", None)
+    if isinstance(names, dict):
+        return names == STAGE1_CLASS_NAMES
+    path = model_path_in_use(model)
+    return path is not None and path.name == STAGE1_MODEL_FILE
+
+
+def class_ids_for_model(model=None) -> list[int]:
+    """Return the YOLO class IDs to request from predict() for the active model taxonomy."""
+    return STAGE1_CLASS_IDS if _is_stage1_6class_model(model) else DETECTION_CLASS_IDS
+
+
+def canonical_vehicle_label(cls_id: int, raw_label: str, model=None, is_overhead: bool = True) -> str | None:
+    """Map raw YOLO class ID/name to Urban Flow canonical vehicle label, or None if non-vehicle."""
+    if _is_stage1_6class_model(model):
+        mapped = STAGE1_CANONICAL_LABELS.get(raw_label)
+        return mapped if mapped in VEHICLE_CLASSES else None
+    if cls_id == 0:
+        return None
+    if cls_id == 67:
+        return "car" if is_overhead else None
+    return raw_label if raw_label in VEHICLE_CLASSES else None
+
+
 def _uses_india_model(model=None) -> bool:
     path = model_path_in_use(model)
-    return path is not None and path.name == INDIA_MODEL_FILE
+    return path is not None and path.name in (INDIA_MODEL_FILE, STAGE1_MODEL_FILE)
 
 
 def overlap_limits(model=None) -> tuple[float, float]:
@@ -687,11 +736,12 @@ def _detect_candidates(
     if is_grid:
         # 4-camera CCTV layout:
         # Full-frame inference with road ROI perspective filtering
+        stage1_model = _is_stage1_6class_model(model)
         with model_access(cancellation_check, "Detection was cancelled while acquiring inference lock."):
             full_res = model.predict(
                 frame,
                 verbose=False,
-                classes=DETECTION_CLASS_IDS,
+                classes=class_ids_for_model(model),
                 conf=VIT_CONFIDENCE if vit_model else INDIA_CONFIDENCE if india_model else 0.08,
                 imgsz=imgsz,
             )[0]
@@ -700,22 +750,20 @@ def _detect_candidates(
             raise OperationCancelledError("Detection was cancelled after YOLO inference.")
 
         people = []
-        for b in full_res.boxes:
-            if int(b.cls[0].item()) == 0:
-                people.append([int(v) for v in b.xyxy[0].tolist()])
+        if not stage1_model:
+            for b in full_res.boxes:
+                if int(b.cls[0].item()) == 0:
+                    people.append([int(v) for v in b.xyxy[0].tolist()])
         total_pedestrians = len(people)
 
         qw, qh = width / 2.0, height / 2.0
         for b in full_res.boxes:
             cls_id = int(b.cls[0].item())
-            label = full_res.names[cls_id]
+            raw_label = full_res.names[cls_id]
             conf = float(b.conf[0].item())
 
-            # Never count pedestrians as vehicles
-            if cls_id == 0:
-                continue
-
-            if label not in VEHICLE_CLASSES:
+            label = canonical_vehicle_label(cls_id, raw_label, model=model, is_overhead=False)
+            if label is None:
                 continue
 
             coords = [int(v) for v in b.xyxy[0].tolist()]
@@ -762,11 +810,12 @@ def _detect_candidates(
         if cancellation_check and cancellation_check():
             raise OperationCancelledError("Detection was cancelled before aerial inference.")
 
+        stage1_model = _is_stage1_6class_model(model)
         with model_access(cancellation_check, "Detection was cancelled while acquiring inference lock."):
             full_res = model.predict(
                 frame,
                 verbose=False,
-                classes=DETECTION_CLASS_IDS,
+                classes=class_ids_for_model(model),
                 conf=VIT_CONFIDENCE if vit_model else INDIA_CONFIDENCE if india_model else 0.10,
                 imgsz=imgsz,
             )[0]
@@ -779,16 +828,12 @@ def _detect_candidates(
             raw_label = full_res.names[cls_id]
             conf = float(b.conf[0].item())
 
-            if cls_id == 0:
+            if not stage1_model and cls_id == 0:
                 total_pedestrians += 1
                 continue
 
-            # In overhead aerial views, rectangular cars are often classified as cell phone by COCO models
-            if cls_id == 67:
-                label = "car"
-            elif raw_label in VEHICLE_CLASSES:
-                label = raw_label
-            else:
+            label = canonical_vehicle_label(cls_id, raw_label, model=model, is_overhead=True)
+            if label is None:
                 continue
 
             coords = [int(v) for v in b.xyxy[0].tolist()]
