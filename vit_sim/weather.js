@@ -46,8 +46,8 @@ window.__makeWeather = async function (E) {
         .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
       if(uWet>.005){vec3 up=normalize((viewMatrix*vec4(0.,1.,0.,0.)).xyz);normal=normalize(mix(normal,up,min(.96,wPud+.35*wDamp))+(viewMatrix*vec4(wSl.x,0.,wSl.y,0.)).xyz*.12);}`)
         .replace('#include <opaque_fragment>', `if(uWet>.005){vec3 V=normalize(vWx-cameraPosition);float c=max(-V.y,0.),F=.02+.98*pow(1.-c,5.);vec3 R=mix(uSkyH,uSkyZ,clamp(c*1.4,0.,1.));
-       if(uReflOn>.5){vec4 q=uReflM*vec4(vWx,1.);vec2 u=q.xy/q.w+wSl*.018;float sp=mix(.05,.004,wPud);vec3 s=vec3(0.);for(int i=0;i<6;i++){float k=(float(i)-2.5)/2.5;s+=texture2D(tRefl,clamp(u+vec2(k*sp*.12,k*sp),.002,.998)).rgb;}s=pow(clamp(s/6.,0.,1.),vec3(2.2));R=s/(1.08-s);}
-       float k=F*mix(wDamp*.55,1.,wPud)*smoothstep(${(RY - 1).toFixed(2)},${(RY - .2).toFixed(2)},vWx.y);outgoingLight=mix(outgoingLight,R,k);}
+       if(uReflOn>.001){vec4 q=uReflM*vec4(vWx,1.);vec2 u=q.xy/q.w+wSl*.018;float sp=mix(.05,.004,wPud);vec3 s=vec3(0.);for(int i=0;i<6;i++){float k=(float(i)-2.5)/2.5;s+=texture2D(tRefl,clamp(u+vec2(k*sp*.12,k*sp),.002,.998)).rgb;}vec2 rim=min(u,1.-u);float valid=smoothstep(0.,.05,min(rim.x,rim.y))*step(.001,q.w);R=mix(R,clamp(s/6.,vec3(0.),vec3(12.)),valid*uReflOn);}
+       float k=F*mix(wDamp*.62,1.,wPud)*smoothstep(${(RY - 1).toFixed(2)},${(RY - .2).toFixed(2)},vWx.y);outgoingLight=mix(outgoingLight,R,k);}
       #include <opaque_fragment>`);
     };
     m.customProgramCacheKey = () => 'wet' + flat; m.needsUpdate = true;
@@ -68,7 +68,9 @@ window.__makeWeather = async function (E) {
     if(p.y<${RY.toFixed(2)}||a.w<.6||b.w<.6){gl_Position=vec4(2.,2.,2.,1.);return;}
     vec2 d=(b.xy/b.w-a.xy/a.w)*uPx;d=length(d)>1e-3?normalize(d):vec2(0.,1.);vec2 n=vec2(-d.y,d.x);float w=(far?.018:.0045)*projectionMatrix[1][1]*uPx.y*.5/a.w,wp=clamp(w,.55,5.);vA=(far?.26:.62)*min(1.,w/wp+.2)*smoothstep(.6,3.,a.w)*(far?1.:1.-smoothstep(16.,30.,a.w));
     vec4 q=mix(a,b,position.y);q.xy+=n*position.x*wp/uPx*2.*q.w*.5;gl_Position=q;}`,
-    `uniform vec3 uCol;varying float vA;varying vec2 vQ;void main(){float a=vA*(1.-vQ.x*vQ.x)*smoothstep(0.,.25,vQ.y)*smoothstep(1.,.6,vQ.y);gl_FragColor=vec4(uCol*1.25,a);END}`), 12);
+    `uniform vec3 uCol;varying float vA;varying vec2 vQ;void main(){float a=vA*(1.-vQ.x*vQ.x)*smoothstep(0.,.25,vQ.y)*(1.-smoothstep(.6,1.,vQ.y));gl_FragColor=vec4(uCol*1.25,clamp(a,0.,.55));END}`), 12);
+  fall.material.forceSinglePass=true;
+  fall.material.blending=THREE.AdditiveBlending;
   const splash = add(quad(2000, { s: seeds(2000) }), mat(`attribute vec4 s;uniform float uT;varying vec2 vU;varying float vA;float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
    void main(){float t=uT/.3+s.w*5.,k=mod(floor(t),977.),u=fract(t);vec3 fw=-vec3(viewMatrix[0][2],0.,viewMatrix[2][2]);fw=normalize(fw+1e-4);vec2 r=vec2(h(s.xy+k*.013),h(s.yz+k*.017))-.5;vec3 rt=vec3(-fw.z,0.,fw.x);
     vec3 p=vec3(cameraPosition.x,${(RY + .02).toFixed(2)},cameraPosition.z)+fw*(22.+r.x*40.)+rt*r.y*44.;vec3 q=p+rt*position.x*.115*(.6+.8*s.x)+vec3(0.,(position.y-.18)*.23*(.6+.8*s.x),0.);
@@ -78,13 +80,24 @@ window.__makeWeather = async function (E) {
   const spray = add(quad(NP, { a: pA, b: pB }), mat(`attribute vec4 a;attribute vec2 b;varying vec2 vU;varying float vA;void main(){float c=cos(b.y*6.28),s=sin(b.y*6.28);vec2 q=vec2(position.x,position.y*2.-1.);q=mat2(c,s,-s,c)*q;vec4 p=viewMatrix*vec4(a.xyz,1.);p.xy+=q*a.w*vec2(1.,.75);float k=floor(b.y*3.99);vU=(vec2(position.x*.5+.5,position.y)+vec2(mod(k,2.),floor(k/2.)))/2.;vA=b.x;gl_Position=projectionMatrix*p;}`,
     `uniform sampler2D tM;uniform vec3 uCol;varying vec2 vU;varying float vA;void main(){gl_FragColor=vec4(uCol*1.12,texture2D(tM,vU).r*vA);END}`, { tM: { value: tSpr } }), 10);
   W.objects = [fall, splash, spray];
-  W.setSpray = (list, cam) => {
+  W.setSpray = (list, cam, driver, dims) => {
     let n = 0; const wet = W.cur.wet; if (wet > .2) for (const v of list) {
       const sp = v.v || 0; if (v.parked || sp < 2.2) continue; const d = Math.hypot(v.x - cam.x, v.z - cam.z); if (d > 110 || cam.y > 90) continue;
       const L = v.t.l, w = v.t.w, s = Math.sin(v.yaw), c = Math.cos(v.yaw), str = cl((sp - 2) / 9) * wet * (L < 2.6 ? .4 : L > 6 ? 1.25 : 1);
-      for (let j = 0; j < (d < 55 ? 6 : 3) && n < NP; j++, n++) {
+      for (let j = 0; j < (d < 55 ? 6 : 3) && n < NP-(driver?16:0); j++, n++) {
         const id = ((v.id || 1) * .137 + j * .618) % 1, ph = (W.T * 1.7 + id * 5) % 1, sd = j % 2 ? 1 : -1, bk = L * .42 + ph * (1 + sp * .22), ox = sd * w * .38 * (1 + ph * .5);
         pA.setXYZW(n, v.x - s * bk + c * ox, RY + (v.y || 0) + .18 + ph * .5, v.z - c * bk - s * ox, (.22 + ph * .85) * (L > 6 ? 1.5 : L < 2.6 ? .6 : 1)); pB.setXY(n, str * .5 * (1 - ph) * cl(ph * 8), id);
+      }
+    }
+    if(driver&&wet>.2&&Math.abs(driver.v)>2&&driver.sink<.1){
+      const si=Math.sin(driver.yaw),co=Math.cos(driver.yaw),speed=Math.abs(driver.v);
+      const [track,front,rear]=dims.wb;
+      for(let k=0;k<16&&n<NP;k++,n++){
+        const phase=(W.T*2.5+(k>>1)*.125)%1,side=k%2?1:-1;
+        const z=(driver.v>0?rear:front)-Math.sign(driver.v)*phase*(.48+.13*speed);
+        const x=side*(track+.28*phase),strength=wet*cl((speed-2)/12);
+        pA.setXYZW(n,driver.x+si*z+co*x,RY+(driver._dipY||0)+.12+phase*.38,driver.z+co*z-si*x,.16+.56*phase);
+        pB.setXY(n,strength*.5*(1.-phase)*cl(phase*12),k*.13)
       }
     }
     spray.geometry.instanceCount = n; spray.visible = n > 0; pA.needsUpdate = pB.needsUpdate = true;
@@ -98,9 +111,9 @@ window.__makeWeather = async function (E) {
   const mir = new Map(), mCam = new THREE.PerspectiveCamera(), bias = new THREE.Matrix4().set(.5, 0, 0, .5, 0, .5, 0, .5, 0, 0, .5, .5, 0, 0, 0, 1);
   const PY = RY + .03, pl = new THREE.Plane(), cp = new THREE.Vector4(), qv = new THREE.Vector4(), f3 = new THREE.Vector3(), sz = new THREE.Vector2();
   function mirror(cam, w, h, key) {
-    let M = mir.get(key); if (!M) { if (mir.size > 7) { const k0 = mir.keys().next().value; mir.get(k0).rt.dispose(); mir.delete(k0); } mir.set(key, M = { rt: asScreen(new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType })), m: new THREE.Matrix4(), pos: new THREE.Vector3(1e9), n: key }); }
-    const mRT = M.rt; if (key && M.pos.equals(cam.position) && (W.holdMirror || (W.shareMirror && ++M.n % 3))) { U.uReflM.value.copy(M.m); U.tRefl.value = mRT.texture; U.uReflOn.value = 1; return; } M.pos.copy(cam.position);
-    const rw = Math.max(16, Math.round(w * .5)), rh = Math.max(16, Math.round(h * .5)); if (mRT.width !== rw || mRT.height !== rh) mRT.setSize(rw, rh);
+    let M = mir.get(key); if (!M) { if (mir.size > 7) { const k0 = mir.keys().next().value; mir.get(k0).rt.dispose(); mir.delete(k0); } mir.set(key, M = { rt: new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType }), m: new THREE.Matrix4(), pos: new THREE.Vector3(1e9), n: key }); }
+    const mRT = M.rt; if (key && M.pos.equals(cam.position) && (W.holdMirror || (W.shareMirror && ++M.n % 3))) { U.uReflM.value.copy(M.m); U.tRefl.value = mRT.texture; U.uReflOn.value = cl((W.cur.wet-.24)/.16); return; } M.pos.copy(cam.position);
+    const ratio=key?.5:W.mirrorScale*W.renderScale;const rw=Math.max(16,Math.round(w*ratio)),rh=Math.max(16,Math.round(h*ratio)); if (mRT.width !== rw || mRT.height !== rh) mRT.setSize(rw, rh);
     cam.updateMatrixWorld(); const p = cam.position; cam.getWorldDirection(f3); mCam.position.set(p.x, 2 * PY - p.y, p.z); 
     // mirrored camera basis: right stays, up and forward flip their height
     const u = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion); mCam.up.set(-u.x, u.y, -u.z); mCam.lookAt(p.x + f3.x, 2 * PY - p.y - f3.y, p.z + f3.z); mCam.near = cam.near; mCam.far = Math.min(cam.far, 1500); mCam.projectionMatrix.copy(cam.projectionMatrix); mCam.updateMatrixWorld();
@@ -108,8 +121,8 @@ window.__makeWeather = async function (E) {
     pl.set(new THREE.Vector3(0, 1, 0), -(PY + .02)).applyMatrix4(mCam.matrixWorldInverse); cp.set(pl.normal.x, pl.normal.y, pl.normal.z, pl.constant); const e = mCam.projectionMatrix.elements;
     qv.set((Math.sign(cp.x) + e[8]) / e[0], (Math.sign(cp.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]); cp.multiplyScalar(2 / cp.dot(qv)); e[2] = cp.x; e[6] = cp.y; e[10] = cp.z + 1; e[14] = cp.w; mCam.projectionMatrixInverse.copy(mCam.projectionMatrix).invert();
     const vis = W.objects.map(o => o.visible), au = renderer.shadowMap.autoUpdate, sc = renderer.getScissorTest(), hid = E.hideInMirror().filter(o => o.visible); W.objects.forEach(o => o.visible = false); hid.forEach(o => o.visible = false);
-    U.tRefl.value = blank; U.uReflOn.value = 0; renderer.shadowMap.autoUpdate = false; renderer.setScissorTest(false); const rt = renderer.getRenderTarget(); renderer.setRenderTarget(mRT); renderer.clear(); drawOff(mCam); renderer.setRenderTarget(rt);
-    renderer.setScissorTest(sc); renderer.shadowMap.autoUpdate = au; W.objects.forEach((o, i) => o.visible = vis[i]); hid.forEach(o => o.visible = true); M.m.copy(U.uReflM.value); U.tRefl.value = mRT.texture; U.uReflOn.value = 1;
+    U.tRefl.value = blank; U.uReflOn.value = 0; renderer.shadowMap.autoUpdate = false; renderer.setScissorTest(false); const rt = renderer.getRenderTarget(); try {renderer.setRenderTarget(mRT); renderer.clear(); (W.mirrorDraw||((c,fn)=>fn()))(mCam,()=>renderer.render(scene,mCam));} finally {renderer.setRenderTarget(rt);
+    renderer.setScissorTest(sc); renderer.shadowMap.autoUpdate = au; W.objects.forEach((o, i) => o.visible = vis[i]); hid.forEach(o => o.visible = true); } M.m.copy(U.uReflM.value); U.tRefl.value = mRT.texture; U.uReflOn.value = cl((W.cur.wet-.24)/.16);
   }
 
   /* ---- camera glass ---- */
@@ -132,7 +145,7 @@ window.__makeWeather = async function (E) {
     vec2 rn=vec2(0.);float rm=0.,wipe=0.;if(uRun>.01){run(u,7.,uS.z,rn,rm,wipe);run(u+.37,12.,uS.w+5.,rn,rm,wipe);}
     // beads of water from the Blender model
     vec2 dn=vec2(0.);float dm=0.;for(int k=0;k<2;k++){vec2 sg=k==0?uS.xy:uS.yx*vec2(-1.,1.);float sc=k==0?1.25+.3*h1(uS.z):2.1;vec2 q=u*sc+vec2(h1(uS.w+float(k)),h1(uS.z+3.+float(k)));q=mix(1.-q,q,step(0.,sg));float id=texture2D(tI,q).r;if(id>.02){float per=14.+30.*h1(id*17.),t=uT/per+h1(id*5.+uS.z),c=floor(t),f=t-c;vec3 d=textureLod(tD,q,1.9).rgb;
-      float on=step(h1(id*31.+c*1.7+uS.w+float(k)*9.),uDrops*(k==0?1.:.7))*smoothstep(0.,.04,f)*smoothstep(1.,.93,f);float mk=smoothstep(.03,.34,d.b)*on;dn=mix(dn,(d.rg*2.-1.)*sg,mk);dm=max(dm,mk);}}
+      float on=step(h1(id*31.+c*1.7+uS.w+float(k)*9.),uDrops*(k==0?1.:.7))*smoothstep(0.,.04,f)*(1.-smoothstep(.93,1.,f));float mk=smoothstep(.03,.34,d.b)*on;dn=mix(dn,(d.rg*2.-1.)*sg,mk);dm=max(dm,mk);}}
     dm*=1.-wipe*.85*step(.01,rm+wipe);
     float fg=uFog*(.62+.55*ns(u*vec2(3.,2.2)+uS.zw+uT*.03)+.15*g.g)*(1.-.75*wipe)*(1.-.6*dm);fg=clamp(fg,0.,1.);float l=max(uBlur,max(fg*4.6,uFlow*1.5));l+=uDirt*g.r*1.4;
     vec3 c=B(uu,l);if(uFlow>.02){vec2 v=vec2(0.,.010*uFlow*(.55+.9*gr(gl_FragCoord.xy)));c=(c*2.+B(uu+v,l)+B(uu-v,l)+B(uu+2.*v,l+.4)+B(uu-2.*v,l+.4))/6.;}vec3 av=tap(vec2(.5),9.);
@@ -154,7 +167,7 @@ window.__makeWeather = async function (E) {
     const o = {}; for (const n of ['drops', 'run', 'flow', 'fog', 'blur', 'dirt']) o[n] = (P[n] || 0) * k; return o;
   }
   W.lensState = seed => W.lensOverride || lensNow(seed);
-  W.camFog = cam => { const y = cam.position.y, f = W.cur.fog / (1 + Math.max(0, y - 25) / 45); scene.fog.density = W.fogBase + (y > 60 ? Math.min(f, .8 / (y * 2.4)) : f); }; // from high above, haze never hides the campus
+  W.camFog = cam => { const y = cam.position.y, f = W.cur.fog / (1 + Math.max(0, y - 25) / 55); scene.fog.density = W.fogBase + Math.min(f,.42/Math.max(1,y-25)); }; // from high above, haze never hides the campus
   // A cube capture must never sample the road mirror from the previous camera.
   W.plain = draw => {
     const enabled = U.uReflOn.value, texture = U.tRefl.value;
@@ -164,7 +177,7 @@ window.__makeWeather = async function (E) {
     finally { U.uReflOn.value = enabled; U.tRefl.value = texture; }
   };
   W.shareMirror = true;
-  W.prepare = (cam, w, h, key = 0) => { W.camFog(cam); uf.uPx.value.set(w, h); if (W.cur.wet > .05 && W.reflect && cam.position.y < 160) mirror(cam, w, h, key); else { U.uReflOn.value = 0; U.tRefl.value = blank; } };
+  W.prepare = (cam, w, h, key = 0) => { W.camFog(cam); uf.uPx.value.set(w, h); if (W.cur.wet > .24 && W.reflect && cam.position.y < 160) mirror(cam, w, h, key); else { U.uReflOn.value = 0; U.tRefl.value = blank; } };
   /* draws one camera picture into the given part of the screen (viewport as three.js takes it) */
   W.view = (cam, x, y, w, h, seed = 1, turn = 0) => { const ex = renderer.toneMappingExposure; renderer.toneMappingExposure = ex * (1 + W.night * .9); try { view(cam, x, y, w, h, seed, turn); } finally { renderer.toneMappingExposure = ex; } };
   const kept = new Map(); // last picture of each camera; turn: 0 draw now, 1 draw now and keep, 2 show the kept picture again
@@ -182,17 +195,17 @@ window.__makeWeather = async function (E) {
     renderer.render(lScene, lCam);
   };
   function apply() {
-    const c = W.cur; U.uWet.value = c.wet; U.uPud.value = c.pud; U.uFall.value = cl(c.n / 9000 + (c.n > 50 ? .3 : 0)); uf.uV.value = lerp(6, 9, cl(c.n / 18000));
+    const c = W.cur; U.uWet.value = c.wet; U.uPud.value = c.pud; U.uFall.value = cl(c.n / 9000 + .26*cl(c.n/1100)); uf.uV.value = lerp(6, 9, cl(c.n / 18000));
     fall.geometry.instanceCount = Math.round(c.n * W.detail); splash.geometry.instanceCount = Math.round(c.spl * W.detail); fall.visible = c.n > 20; splash.visible = c.spl > 5; if (c.wet < .2) spray.visible = false;
   }
-  W.detail = 1;
+  W.detail = 1; W.updateDetail=apply; W.mirrorScale=.44; W.renderScale=1;
   /* colours follow the sky; called from setTime */
   W.light = (zen, hor, night, dusk) => { W.night = night; U.uSkyZ.value.copy(zen); U.uSkyH.value.copy(hor); uf.uCol.value.copy(hor).multiplyScalar(1 - night * .2).addScalar(.03 + night * .05); };
   W.set = (o, now) => { if (o.level !== undefined) W.level = cl(Math.round(o.level), 0, LV.length - 1); if (o.lens) W.lens = o.lens; if (o.strength !== undefined) W.strength = cl(+o.strength); if (now) { W.cur = { ...LV[W.level] }; apply(); } };
   /* rain builds up over a few seconds; the road dries more slowly than the rain stops. Returns true while the light changes. */
   W.step = dt => {
     W.T += dt; uf.uT.value = W.T % 5000; U.uWT.value = W.T % 1000; const t = LV[W.level], c = W.cur; let ch = false;
-    for (const k in t) { const k1 = 1 - Math.exp(-dt / ((k === 'wet' || k === 'pud') && t[k] < c[k] ? 6 : 1.4)), d = t[k] - c[k]; if (d) { if (Math.abs(d) < Math.max(1e-6, .004 * Math.max(Math.abs(t[k]), k === 'n' ? 2000 : k === 'fog' ? .002 : .2))) c[k] = t[k]; else c[k] += d * k1; ch = true; } }
+    for (const k in t) { const k1 = 1 - Math.exp(-dt / ((k === 'wet' || k === 'pud') ? (t[k]<c[k]? (k==='pud'?14:9) : (k==='pud'?4:2)) : 1.65)), d = t[k] - c[k]; if (d) { if (Math.abs(d) < Math.max(1e-6, .004 * Math.max(Math.abs(t[k]), k === 'n' ? 2000 : k === 'fog' ? .002 : .2))) c[k] = t[k]; else c[k] += d * k1; ch = true; } }
     if (ch) apply(); return ch;
   };
   apply(); return W;

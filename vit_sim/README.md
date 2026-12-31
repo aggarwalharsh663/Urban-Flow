@@ -2,7 +2,35 @@
 
 Extract the entire ZIP. Double-click start.bat on Windows with Python 3.7+ or Node.js installed. Keep the server window open. Press Ctrl+C there when finished. Each launch gets a fresh loopback port, so browser storage such as saved signal layouts on the old port does not carry over automatically. To reuse the original origin, stop your old server first and run python -m http.server 8080 --bind 127.0.0.1 in this folder and open http://localhost:8080/.
 
-Standalone mode starts on Low with a 921,600-pixel rendering budget. High and Ultra retain the richer effects. UrbanFlow and synthetic modes keep their previous startup profile. The FPS readout uses elapsed time. Routing now caches shortest paths by origin for the static road network.
+Standalone mode starts on Low with a 921,600-pixel rendering budget. Medium, High and Ultra retain the richer effects. UrbanFlow and synthetic modes keep their previous startup profile. The FPS readout uses elapsed time. Routing now caches shortest paths by origin for the static road network.
+
+## v5.0 rendering guide
+
+Open Rendering_checks.html locally for paired captures and measurements. Choose Graphics in the existing dock. Press F8 once to sample 300 frames after a warm-up frame. F8 closes the display or cancels an active run. Keep the view, weather and quality constant during the sample. The frame meter reports mean FPS from elapsed time and 1% low FPS from the slowest three frame times. It counts render calls and triangles submitted across passes during the main render, including reflections and post-processing. It does not measure GPU time, VRAM or texture bytes. Avoid profiling while switching views or recording video.
+
+| Profile | Directional shadow | Occlusion | Wet mirror width | Rain count |
+| --- | --- | --- | --- | --- |
+| Low | Contact shading only | Static map and vehicle patches | Sky only | 32% |
+| Medium | 1536 PCF soft | 2 slices × 2 steps | 32% | 60% |
+| High | 2048 PCF soft | 2 × 3 | 44% | 82% |
+| Ultra | 4096 PCF soft | 3 × 5 | 56% | 100% |
+
+Mirror resolution also follows adaptive resolution. Medium through Ultra use the existing depth-based GTAO approximation, bilateral blur, HDR bloom and adaptive scaling. Low stays on the direct ACES output path for compatibility. The game still starts in Low in standalone mode. The original High profile and its programmatic key remain available. Select Medium first when testing shadows on a laptop.
+
+### Files changed from v4.8
+
+- index.html connects the existing graphics manager to building footprints, palms and trees. It adds the Medium option, lighting and cloud adjustments, light-space shadow snapping, revised physical paint parameters, wheel contacts, driver spray, exponential chase camera smoothing and the F8 meter.
+- graphics.js adds a startup contact-shading atlas and a packed 256-square surface texture encoding two slope components, roughness variation and cavity detail. It changes asphalt edge deposits, wall and terrain response, paint flakes, rubber, alloy, foliage transmission, occlusion stability and linear-light colour grading. The shared vehicle probe captures at most one cube face per frame, followed by PMREM filtering. Its first local result needs six eligible frames. Sky environment lighting remains available during capture.
+- weather.js changes droplet blending, tyre spray, accumulation and drying, altitude-dependent fog and the reflection pass. Wet road reflections use a linear half-float target and are composited before ACES. The separate CCTV lens path is preserved. Quality changes no longer snap weather to its target.
+- README.md contains this guide. Rendering_checks.html is a new, optional standalone report with embedded images.
+
+No runtime dependencies were added. The simulation uses bundled Three.js r160. The two added textures use about 16.3 MiB combined if stored as RGBA8 including mipmaps, excluding CPU copies, allocation overhead and alignment. This is a size estimate. The contact atlas approximates ground-level darkening. Foliage uses thin-surface backlighting. No full light transport, new compression decoder or per-vehicle reflection cameras were added. Driver spray follows vehicle speed. Lens droplets remain a CCTV effect because Drive uses an external chase camera.
+
+### Validation scope
+
+- The Node scene harness used real Three.js geometry with a stub renderer. It checked all 16 player selections, finish packs, camera modes, junction and CCTV logic, fixed, actuated and ambulance traffic modes, parked impacts and reversing, all seven weather presets, fog progression, retained puddles, the F8 formula and graphics fallback after an intentionally injected probe failure.
+- Chromium with SwiftShader was used separately for WebGL checks. Startup servers were verified on Linux with Python and Node. The Windows batch file and simulation bridges remain unchanged. Online map tiles still require internet as before.
+- No changes to car counts, the vehicle binary, campus layout, routing, parking geometry or traffic configuration. Visible traffic still depends on simulation activity.
 
 ## How the map was built
 * Positions and shapes: every road, building footprint, the campus boundary wall, VIT Lake, the railway, parking lots,
@@ -80,3 +108,25 @@ Drive offers 16 cars including the BMW X5, G-Class and MPV. The default detailed
 These are original approximations. Dimensions are nominal body and axle targets, excluding projecting trim. The Defender uses a body length without the spare. The G-Class retains the existing body size with an adjusted wheelbase. Generic vehicles retain their original dimensions. No changes to roads, traffic logic or suspension.
 
 References include the [MG manual](https://mgmotor.scene7.com/is/content/mgmotor/mgselect/en/global/documents/mg-cyberster-manual.pdf), [BMW M5 specifications](https://www.press.bmwgroup.com/global/article/attachment/T0295532EN/430426), [BMW X5 dimensions](https://www.bmw.in/content/dam/bmw/marketIN/bmw_in/brochure%20download/brochureupload/2020/PR69499_INR-CWW-BMW_NSC_X5_SpecSheet_Sept21.pdf.asset.1631529740169.pdf) and [Fortuner specifications](https://tweb.toyotabharat.com/fortuner.html).
+
+## V4.6 fountains
+
+The Main Building and library fountains use curved streams, moving highlights, falling droplets and expanding ripples. Low quality halves the nearby spray count. Spray stops beyond 85 metres and ripples stop beyond 110 metres. These are visual effects and do not affect driving or collisions.
+
+## V4.7 landmarks and car detailing
+
+Main Gate uses the supplied entrance photo for the white panel finish, slotted pylons and curved side walls. Parts that conflict with existing roads or buildings are skipped. Technology Tower uses the [VIT front photograph](https://vit.ac.in/AISC-2023/assets/img/tt.jpg), [entrance photograph](https://files.yappe.in/place/full/vellore-institute-of-technology-4223789.webp) and [wide elevation](https://media.edexlive.com/edexlive/import/2019/9/16/original/TT_FINAL_PHOTO_27-12-2007.jpg) as visual references. The facade is locally drawn and scaled to individual floors. Rear and side geometry are estimates. No AI texture is used.
+
+Drive mode includes Cyberster soft-top shading, M5 exhaust outlets, BMW lighting details, G-Class lamp outlines and Scorpio-N and Fortuner grille trim. The underlying vehicle bodies remain approximations.
+
+## V4.8 campus access and parking
+
+Drive mode checks parked vehicle footprints at each physics substep, including reverse and steering. Parked vehicles stay stationary. This is a contact stop, with no damage model. The motorcycle lot uses OpenStreetMap way 1548815395. Individual parking slots and occupancy are simulated.
+
+The 18 additional access ways appear in the 3D world, minimap and map overlay. They use mapped centre lines with estimated widths of 4.2 or 5.4 metres. The through-traffic and SUMO routing networks are unchanged. Road 1540173553 is excluded because its centre line intersects the simulated R Block. Just Bake now occupies the building containing its mapped point. Other outlets with point data only have markers rather than invented building shapes. Campus business listings may change.
+
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The derived map arrays in index.html (accessWays, shopPins, Bike Parking) are available under ODbL. The coordinate conversion is in toGeo. Each identifier can be checked at https://www.openstreetmap.org/way/ID or https://www.openstreetmap.org/node/ID.
+
+Added way IDs: 89210995 89212793 89215252 89221515 412303849 1117411989 1542846679 1543114455 1543114456 1543114457 1543114460 1549529386 1549529389 1549728994 1550345549 1556052408 1546010821 1546010822
+
+Technology Tower is 22% taller in this version. The Main Gate sign tower rises to about 24 m including its cap. Both heights are visual estimates. The gate openings and trim were adjusted without scaling the ground-level guard rooms.
