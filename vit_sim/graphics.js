@@ -67,13 +67,13 @@ window.__makeGraphics = function (E) {
       {vec3 gL=directionalLights[0].direction,gV=normalize(vViewPosition);float gB=pow(clamp(dot(gV,-normalize(gL+normal*.4)),0.,1.),3.)*.9+clamp(-dot(normal,gL),0.,1.)*.42;
        reflectedLight.directDiffuse+=directLight.color*diffuseColor.rgb*vec3(1.05,1.2,.42)*gB*RECIPROCAL_PI*${(o.sss || 1).toFixed(2)};}
       #endif` }),
-    paint: () => ({ c: `float gd=length(vViewPosition);float gNear=smoothstep(16.,4.,gd),gMid=smoothstep(60.,15.,gd);vec2 gp=vec2(vGl.z+vGl.x*.7,vGl.y);float gk=gF(gp*2.3+vec2(vGl.x,0.));
+    paint: () => ({ c: `float gd=length(vViewPosition);float gNear=1.-smoothstep(4.,16.,gd),gMid=1.-smoothstep(15.,60.,gd);vec2 gp=vec2(vGl.z+vGl.x*.7,vGl.y);float gk=gF(gp*2.3+vec2(vGl.x,0.));
       float gDust=smoothstep(.85,.2,vGl.y)*(.3+.7*gk)*(1.-uGWet)*gMid;diffuseColor.rgb*=1.+(gk-.5)*.06;diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.30,.26,.21),gDust*.22);`,
       r: `roughnessFactor=clamp(roughnessFactor+(gk-.5)*.05+gDust*.35,.04,1.);`,
       // metallic flakes tilt only the colour layer; the clear lacquer above stays smooth, and carries water beads in rain
       n: `if(gNear>0.){vec2 gc=vec2(vGl.z+vGl.y*.37,vGl.x+vGl.y*.61)*260.;vec2 gw=fwidth(gc);vec2 gh=gH2(floor(gc))-.5;normal=normalize(normal+vec3(gh,0.)*.07*gNear*(1.-smoothstep(.25,.9,max(gw.x,gw.y))));}`,
       cc: `if(uGRain>.01&&gNear>0.){vec2 gb=bead(vec2(vGl.z,vGl.x+vGl.y),24.)+bead(vec2(vGl.z,vGl.x+vGl.y)+7.3,41.);clearcoatNormal=normalize(clearcoatNormal+vec3(gb,0.)*.55*uGRain*gNear);}` }),
-    glass: () => ({ c: 'float gd=length(vViewPosition);float gNear=smoothstep(18.,5.,gd);', r: '',
+    glass: () => ({ c: 'float gd=length(vViewPosition);float gNear=1.-smoothstep(5.,18.,gd);float edge=pow(1.-clamp(abs(dot(normalize(vViewPosition),normalize(vNormal))),0.,1.),4.);diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.24,.34,.43),edge*.24);', r: '',
       n: `if(uGRain>.01&&gNear>0.){vec2 gq=vec2(vGl.x+vGl.z*.8,vGl.y);vec2 gb=bead(gq,20.)+bead(gq+vec2(0.,uGT*.16*(.5+gH(vec2(floor(gq.x*30.),3.)))),30.);normal=normalize(normal+vec3(gb,0.)*.5*uGRain*gNear);}` }) };
   const BEAD = 'vec2 bead(vec2 p,float s){p*=s;vec2 i=floor(p),h=gH2(i);vec2 d=fract(p)-.25-.5*h;float r=.12+.2*gH(i+5.);float q=length(d)/r;return q<1.&&h.x>.35?d/r*q*1.6:vec2(0.);}\n';
   const hooked = [];
@@ -176,7 +176,7 @@ window.__makeGraphics = function (E) {
   /* builds all shader programs while the loading screen is still up, on several processor cores where the browser can */
   G.warm = async (cam, cameras) => {
     const go = async () => { try { await Promise.race([renderer.compileAsync(scene, cam), new Promise(r => setTimeout(r, 20000))]); } catch (_) { } };
-    if (cameras) await WX.warm(); if (cameras && G.P.post) await go();   // junction-camera pictures use the screen version of every shader
+    if (cameras && G.P.post) await go();   // junction-camera pictures use the screen version of every shader
     if (G.P.post) { resize(64, 64); renderer.setRenderTarget(rtS); } await go(); renderer.setRenderTarget(null); if (G.P.post) G.render(cam);   // also builds the shadow, shading and glow steps
   };
 
@@ -197,8 +197,15 @@ window.__makeGraphics = function (E) {
     }
     if (tick++ % G.P.every && G.envTex) return;
     const hide = E.hideInProbe().filter(o => o && o.visible), au = renderer.shadowMap.autoUpdate, sky = E.sky.position.clone(); hide.forEach(o => o.visible = false); E.sky.position.copy(want); E.sky.updateMatrixWorld(); renderer.shadowMap.autoUpdate = false;
-    WX.plain(() => { const all = G.envTex ? 1 : 6; for (let k = 0; k < all && face < 6; k++, face++) { renderer.setRenderTarget(cube.renderTarget, face); const cf = cube.children[face]; cull({ position: want, projectionMatrix: cf.projectionMatrix }, 60, () => renderer.render(scene, cf)); } });
-    renderer.setRenderTarget(null); renderer.shadowMap.autoUpdate = au; hide.forEach(o => o.visible = true); E.sky.position.copy(sky);
+    const previousTarget = renderer.getRenderTarget();
+    try { WX.plain(() => { const all = G.envTex ? 1 : 6; for (let k = 0; k < all && face < 6; k++, face++) { renderer.setRenderTarget(cube.renderTarget, face); const cf = cube.children[face]; cull({ position: want, projectionMatrix: cf.projectionMatrix }, 60, () => renderer.render(scene, cf)); } });
+    } finally {
+      renderer.setRenderTarget(previousTarget);
+      renderer.shadowMap.autoUpdate = au;
+      hide.forEach(o => o.visible = true);
+      E.sky.position.copy(sky);
+      E.sky.updateMatrixWorld();
+    }
     if (face === 6) { face = -1; const t = pmrem.fromCubemap(cube.renderTarget.texture, pr[1]); pr = [t, pr[0]]; useEnv(t.texture); }
   };
 

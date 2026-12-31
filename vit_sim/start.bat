@@ -1,32 +1,38 @@
+REM Urban Flow - Adaptive Traffic Signal System
+REM Copyright (c) 2026 Urban Flow <aggarwalharsh663@gmail.com>. All rights reserved.
+REM
+REM Original Author & Sole Intellectual Property Owner: Urban Flow
+REM Any additions, modifications, or contributed files to this project automatically
+REM and irrevocably vest all copyright and intellectual property rights solely in Urban Flow.
+
 @echo off
-rem Urban Flow - Adaptive Traffic Signal System
-rem Copyright (c) 2026 Urban Flow. All rights reserved.
-cd /d "%~dp0"
-netstat -ano | findstr ":8080 " | findstr "LISTENING" >nul 2>nul
-if %errorlevel%==0 (
-    start "" "http://localhost:8080/"
-    exit /b 0
+setlocal
+pushd "%~dp0" || exit /b 1
+for %%F in (index.html graphics.js weather.js vendor\three.min.js assets\vehicles.bin launch.py launch.cjs) do if not exist "%%F" (
+ echo Missing %%F.
+ echo Extract the entire ZIP before starting.
+ goto failed
 )
-where py >nul 2>nul
-if %errorlevel%==0 (
-    start "VIT Campus Sim Server" /min py -m http.server 8080 --bind 127.0.0.1
-    timeout /t 1 /nobreak >nul
-    start "" "http://localhost:8080/"
-    exit /b 0
+py -3 -c "import sys;sys.exit(sys.version_info < (3,7))" >nul 2>&1
+if not errorlevel 1 (
+ py -3 launch.py
+ goto finished
 )
-where python >nul 2>nul
-if %errorlevel%==0 (
-    start "VIT Campus Sim Server" /min python -m http.server 8080 --bind 127.0.0.1
-    timeout /t 1 /nobreak >nul
-    start "" "http://localhost:8080/"
-    exit /b 0
+python -c "import sys;sys.exit(sys.version_info < (3,7))" >nul 2>&1
+if not errorlevel 1 (
+ python launch.py
+ goto finished
 )
-where node >nul 2>nul
-if %errorlevel%==0 (
-    start "VIT Campus Sim Server" /min node -e "const h=require('http'),f=require('fs'),p=require('path'),m={'.html':'text/html','.js':'application/javascript','.css':'text/css','.xml':'application/xml','.json':'application/json'};h.createServer((q,s)=>{const u=(q.url||'/').split('?')[0],rp=p.normalize(u==='/'?'index.html':u.replace(/^\/+/,''));if(rp.startsWith('..')){s.writeHead(403);return s.end();}const fp=p.join(process.cwd(),rp);f.readFile(fp,(e,d)=>{if(e){s.writeHead(404);return s.end('Not found');}s.writeHead(200,{'Content-Type':m[p.extname(fp)]||'application/octet-stream'});s.end(d);});}).listen(8080,'127.0.0.1');"
-    timeout /t 1 /nobreak >nul
-    start "" "http://localhost:8080/"
-    exit /b 0
+where node >nul 2>&1
+if not errorlevel 1 (
+ node launch.cjs
+ goto finished
 )
-echo Python or Node.js is required to serve this app over http://localhost:8080/
+echo Install Python 3.7+ or Node.js to run the simulation.
+:failed
 pause
+popd
+exit /b 1
+:finished
+if errorlevel 1 goto failed
+popd
