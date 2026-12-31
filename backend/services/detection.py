@@ -68,6 +68,7 @@ INDIA_CONFIDENCE = 0.25
 INDIA_MAX_OVERLAP = 0.55
 INDIA_MAX_ENCLOSED = 0.90
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "auto_rickshaw", "bicycle"}
+COCO_VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck"}
 # COCO class IDs: 0: person, 2: car, 3: motorcycle, 5: bus, 7: truck, 67: cell phone
 DETECTION_CLASS_IDS = [0, 2, 3, 5, 7, 67]
 VEHICLE_CLASS_NUMBERS = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
@@ -596,7 +597,7 @@ def canonical_vehicle_label(cls_id: int, raw_label: str, model=None, is_overhead
         return None
     if cls_id == 67:
         return "car" if is_overhead else None
-    return raw_label if raw_label in VEHICLE_CLASSES else None
+    return raw_label if raw_label in COCO_VEHICLE_CLASSES else None
 
 
 def _uses_india_model(model=None) -> bool:
