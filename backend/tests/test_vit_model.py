@@ -46,7 +46,7 @@ def _count(monkeypatch, name, boxes):
 
 def test_normal_app_uses_the_india_model(monkeypatch):
     monkeypatch.delenv("YOLO_MODEL_PATH", raising=False)
-    assert detection.MODEL_FILES[:2] == (detection.INDIA_MODEL_FILE, "yolov8s.pt")
+    assert detection.MODEL_FILES[:3] == (detection.STAGE1_MODEL_FILE, detection.INDIA_MODEL_FILE, "yolov8s.pt")
     assert detection.VIT_MODEL_FILE not in detection.MODEL_FILES
 
 

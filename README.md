@@ -26,7 +26,7 @@ Logo Designing:- Kavy Agarwal
 - Windows 10/11 (commands below use PowerShell), macOS, or Linux.
 - Python **3.10 or newer**. The app is built and tested with 3.13. The setup script uses the installed Python interpreter and creates an isolated virtual environment.
 - Node.js 20 or newer and npm.
-- A local YOLOv8 weights file for image/video analysis. `backend/urbanflow_india.pt` and `backend/yolov8n.pt` are included. The detector uses the first file it finds: `urbanflow_india.pt`, `yolov8s.pt`, `yolov8n.pt`, `yolov8m.pt`, `urbanflow_vit_sim.pt`. Simulated-data mode does not need model weights.
+- A local YOLOv8 weights file for image/video analysis. `backend/urbanflow_india.pt` and `backend/yolov8n.pt` are included. The detector uses the first file it finds: `urbanflow_stage1_v8s.pt`, `urbanflow_india.pt`, `yolov8s.pt`, `yolov8n.pt`, `yolov8m.pt`, `urbanflow_vit_sim.pt`. Simulated-data mode does not need model weights.
 
 - For Windows, install the Python package dependencies in a virtual environment. A CUDA-capable GPU is optional; CPU inference works but may be slower.
 
@@ -87,7 +87,7 @@ If PowerShell prevents running scripts, use `start.bat` instead. There is no nee
 
 ### 2. YOLOv8 weights
 
-`backend/urbanflow_india.pt` and `backend/yolov8n.pt` (the smallest standard model) are part of the project, so nothing has to be downloaded. The detector takes the first of these files in `backend`: `urbanflow_india.pt`, `yolov8s.pt`, `yolov8n.pt`, `yolov8m.pt`, `urbanflow_vit_sim.pt`. To use the larger `yolov8s.pt`, download the official file from [the YOLOv8 model page](https://docs.ultralytics.com/models/yolov8/) into `backend`. It is used if the India model is missing. `yolov8m.pt` is used only if the other three are missing or if `YOLO_MODEL_PATH` names it. Files with other contents than the known official ones are refused.
+`backend/urbanflow_india.pt` and `backend/yolov8n.pt` (the smallest standard model) are part of the project, so nothing has to be downloaded. The detector takes the first of these files in `backend`: `urbanflow_stage1_v8s.pt`, `urbanflow_india.pt`, `yolov8s.pt`, `yolov8n.pt`, `yolov8m.pt`, `urbanflow_vit_sim.pt`. To use the larger `yolov8s.pt`, download the official file from [the YOLOv8 model page](https://docs.ultralytics.com/models/yolov8/) into `backend`. It is used if the India model is missing. `yolov8m.pt` is used only if the other three are missing or if `YOLO_MODEL_PATH` names it. Files with other contents than the known official ones are refused.
 
 If `yolov8n.pt` is missing, download it in PowerShell from the `backend` directory:
 

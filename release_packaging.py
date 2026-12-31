@@ -126,7 +126,7 @@ NOT_RELEASED = (
     "VIT_SimTraining/", "VIT_SimTraining_Exact/", "blender/", "backend/tests/", "frontend/test/", "frontend/.lovable/",
     "frontend/.wrangler/", "frontend/.prettierrc",
     "frontend/.prettierignore", "frontend/AGENTS.md", "frontend/roadmap.md", "backend/requirements-dev.txt",
-    "backend/run-backend-dev.ps1", "build_setup_exe.py", "make_standalone_zip.py", "windows_signing.py", "update_packaging.py", "update_public_key.xml",
+    "backend/run-backend-dev.ps1", "build_setup_exe.py", "make_standalone_zip.py", "windows_signing.py", "update_packaging.py", "update_public_key.xml", "vit_sim/launch.cjs", "vit_sim/launch.py",
 ) + DEVELOPMENT_ONLY
 
 
