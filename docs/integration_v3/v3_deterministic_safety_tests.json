@@ -1,0 +1,37 @@
+{
+  "model_epoch_isolation": {
+    "status": "PASS",
+    "inflight_ran_on": "A",
+    "stale_outcome": "completed_on_original_model_A",
+    "stale_error_message": "",
+    "model_b_stale_frames_executed": 0,
+    "post_switch_ran_on": "B",
+    "metrics": {
+      "max_batch_size": 1,
+      "max_delay_ms": 0.0,
+      "max_queue_size": 16,
+      "model_epoch": 1,
+      "worker_alive": false,
+      "current_queue_depth": 0,
+      "max_queue_depth": 1,
+      "batches_executed": 3,
+      "frames_processed": 3,
+      "dropped_frames": 0,
+      "cancelled_frames": 0,
+      "stale_epoch_cancelled": 0,
+      "avg_batch_size": 1.0,
+      "avg_wait_ms": 1671.354,
+      "avg_infer_ms": 1671.146,
+      "avg_e2e_ms": 3342.5
+    }
+  },
+  "shutdown_timeout_single_worker": {
+    "status": "PASS",
+    "shutdown_returned_false_on_timeout": true,
+    "worker_retained_alive": true,
+    "duplicate_worker_refused": true,
+    "refused_message": "Previous micro-batcher worker is still alive after shutdown timeout; refusing to start a duplicate worker.",
+    "clean_exit_after_release": true,
+    "restart_after_clean_exit_ok": true
+  }
+}
