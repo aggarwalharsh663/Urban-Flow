@@ -668,7 +668,11 @@ def _is_stage1_6class_model(model=None) -> bool:
     if isinstance(names, dict):
         return names == STAGE1_CLASS_NAMES
     path = model_path_in_use(model)
-    return path is not None and path.name == STAGE1_MODEL_FILE
+    return path is not None and path.name.lower() in (
+        STAGE1_MODEL_FILE.lower(),
+        "urbanflow_yolov8s_e_best.pt",
+        "urbanflow_yolov8s_d_best.pt",
+    )
 
 
 def class_ids_for_model(model=None) -> list[int]:

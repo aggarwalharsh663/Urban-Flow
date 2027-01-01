@@ -519,7 +519,7 @@ _MIN_BOX_BASE = _env_float('URBANFLOW_MIN_BOX_PX', 12.0, 0.0, 1000.0)   # smalle
 _MIN_BOX_FLOOR = _env_int('URBANFLOW_MIN_BOX_FLOOR', 6, 0, 1000)
 _MIN_SAMPLE_FPS = _env_float('URBANFLOW_MIN_SAMPLE_FPS', 0.0, 0.0, 1000.0)     # look at least this often (0 = use what the caller asks for)
 _EDGE_ASPECT = _env_float('URBANFLOW_EDGE_ASPECT', 4.5, 1.0, 100.0)        # widest box shape trusted when the box touches the frame edge (a cut-off vehicle)
-_TWO_WHEELERS = {"motorcycle", "bicycle", "motorbike", "scooter", "bike"}
+_TWO_WHEELERS = {"two_wheeler", "cycle", "motorcycle", "bicycle", "motorbike", "scooter", "bike"}
 
 
 def _box_area(b) -> float:
