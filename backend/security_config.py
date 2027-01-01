@@ -149,6 +149,8 @@ PARTIAL_FILE_SECONDS = 15 * 60  # an unfinished file that nobody has written to 
 # Verified SHA-256 Hashes for Supported YOLO Models
 KNOWN_MODEL_HASHES = {
     "urbanflow_stage1_v8s.pt": "b246b31a972b749c9d3c28b27b942e2b1c9e7a0aca3e4df3b038656e6c39028b",  # Verified Stage 1 YOLOv8s Baseline A
+    "urbanflow_yolov8s_e_best.pt": "f18e0ef89fe4a6d8d12caba2ce23fb6d0dcf2a9c541b13abce4d0d0093b3a2ee",  # Verified Stage 1 YOLOv8s Experiment E candidate
+    "urbanflow_yolov8s_d_best.pt": "765874aa736b55b2d3587e99be53acaeab22883e1355bf97ea3985d812a7c128",  # Verified Stage 1 YOLOv8s Experiment D rollback
     "urbanflow_junction.pt": "ff8c6d1e4657804164d32be88c899688ac21bfb284cbb34341446b59808dd6f5",  # run-backend-simulation-model.bat
     "urbanflow_india.pt": "be31ebef85eccb123d95bcb519e3ae9b6e91df08a7071dc3d536179a273f9e66",
     "urbanflow_vit_weather.pt": "8c59b1ab80f8a4fe5542b9136614f653a2dd49c076ab2e0f417ec9d912f8943b",

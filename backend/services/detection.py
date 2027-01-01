@@ -364,12 +364,89 @@ def set_inference_priority():
             pass
 
 
+try:
+    from services.model_registry import (
+        REGISTERED_MODELS,
+        get_inference_params,
+        get_profile_for_model,
+        list_available_models,
+        resolve_model_entry,
+        resolve_selected_model_id,
+    )
+    from services.micro_batcher import CrossCameraMicroBatcher
+except ImportError:
+    from backend.services.model_registry import (
+        REGISTERED_MODELS,
+        get_inference_params,
+        get_profile_for_model,
+        list_available_models,
+        resolve_model_entry,
+        resolve_selected_model_id,
+    )
+    from backend.services.micro_batcher import CrossCameraMicroBatcher
+
+_micro_batcher: CrossCameraMicroBatcher | None = None
+_micro_batcher_lock = threading.Lock()
+
+
+def get_micro_batcher() -> CrossCameraMicroBatcher:
+    global _micro_batcher
+    with _micro_batcher_lock:
+        if _micro_batcher is None:
+            try:
+                max_bs = int(os.getenv("URBANFLOW_MICRO_BATCH_SIZE", "4"))
+            except ValueError:
+                max_bs = 4
+            try:
+                delay_ms = float(os.getenv("URBANFLOW_MICRO_BATCH_DELAY_MS", "8.0"))
+            except ValueError:
+                delay_ms = 8.0
+            try:
+                max_q = int(os.getenv("URBANFLOW_MICRO_BATCH_MAX_QUEUE", "64"))
+            except ValueError:
+                max_q = 64
+            _micro_batcher = CrossCameraMicroBatcher(
+                model_getter=_get_model,
+                inference_lock=_inference_lock,
+                max_batch_size=max_bs,
+                max_delay_ms=delay_ms,
+                max_queue_size=max_q,
+            )
+        return _micro_batcher
+
+
+def is_micro_batching_enabled() -> bool:
+    return os.getenv("URBANFLOW_MICRO_BATCH", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def reset_model_cache_for_switch() -> None:
+    global _model, _model_warmed_up
+
+    def _clear():
+        global _model, _model_warmed_up
+        with _model_lock:
+            _model = None
+            _model_warmed_up = False
+
+    with _micro_batcher_lock:
+        batcher = _micro_batcher
+    if batcher is not None:
+        batcher.notify_model_switch(on_switch=_clear)
+    else:
+        _clear()
+
+
 def _available_model_path() -> Path | None:
     """The file that would be loaded now. A model chosen with YOLO_MODEL_PATH is never swapped for another one (CM-4)."""
     custom_path_env = os.getenv("YOLO_MODEL_PATH", "").strip()
     if custom_path_env:
         custom_path = Path(custom_path_env).resolve()
         return custom_path if custom_path.is_file() else None
+    selected_id = resolve_selected_model_id()
+    if selected_id in REGISTERED_MODELS:
+        entry = REGISTERED_MODELS[selected_id]
+        if entry.path.is_file():
+            return entry.path
     backend_dir = Path(__file__).resolve().parents[1]
     return next(
         (backend_dir / filename for filename in MODEL_FILES if (backend_dir / filename).is_file()),
@@ -400,11 +477,22 @@ def get_detection_status() -> dict:
         if importlib.util.find_spec(package) is None
     ]
     model_path = model_path_in_use()
+    profile = get_profile_for_model(model_path=model_path)
+    entry = resolve_model_entry(model_path=model_path)
+    infer_params = get_inference_params(profile)
     return {
         "computer_vision_ready": not missing_dependencies,
         "missing_dependencies": missing_dependencies,
         "model_available": model_path is not None and (_refused is None or _refused != _file_version(model_path)),
         "model_name": model_path.name if model_path else None,
+        "model_id": entry.model_id if entry else (f"coco_{model_path.stem}" if model_path else None),
+        "class_schema": profile.schema_name,
+        "classes": dict(profile.class_map),
+        "pcu_weights": dict(profile.pcu_weights),
+        "inference_config": infer_params,
+        "micro_batching_enabled": is_micro_batching_enabled(),
+        "micro_batcher_metrics": get_micro_batcher().get_metrics() if _micro_batcher is not None else None,
+        "available_models": list_available_models(),
         "pytorch_threads": get_pytorch_thread_config(),
     }
 
