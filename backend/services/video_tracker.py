@@ -162,8 +162,12 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
     return _env_number(float, name, default, lo, hi)
 
 
-# YOLO input size for video frames (was a fixed 640, which missed small/distant vehicles).
-VIDEO_INFERENCE_IMGSZ = (_env_int("URBANFLOW_VIDEO_IMGSZ", 640, 320, 1280) // 32) * 32
+# YOLO input size for video frames: honor URBANFLOW_VIDEO_IMGSZ or URBANFLOW_IMGSZ (written by switch_model.ps1).
+_RAW_VIDEO_IMGSZ = (
+    _env_int("URBANFLOW_VIDEO_IMGSZ", 0, 320, 1280)
+    or _env_int("URBANFLOW_IMGSZ", 640, 320, 1280)
+)
+VIDEO_INFERENCE_IMGSZ = (_RAW_VIDEO_IMGSZ // 32) * 32
 # Single whole-junction video: how densely to sample and how many frames at most.
 JUNCTION_VIDEO_SAMPLE_FPS = _env_float("URBANFLOW_JUNCTION_SAMPLE_FPS", 3.0, 0.5, 10.0)
 JUNCTION_VIDEO_MAX_FRAMES = _env_int("URBANFLOW_JUNCTION_MAX_FRAMES", 48, 4, 180)
@@ -1197,19 +1201,47 @@ def _analyse_directional_video_clip_impl(
         if cancellation_check and cancellation_check():
             raise OperationCancelledError(f"Video processing cancelled during {norm_dir} analysis.")
 
-        # Vectorized batch YOLO inference with PyTorch inference mode (zero autograd tracking memory)
-        inference_ctx = torch.inference_mode() if torch is not None else nullcontext()
-        with inference_ctx:
-            # Another job may have used the model for a while
-            with model_access(cancellation_check, f"Video processing cancelled during {norm_dir} analysis."):
-                res_chunk = model.predict(
-                    curr_batch_frames,
-                    verbose=False,
-                    classes=class_ids_for_model(model),
-                    conf=infer_conf,
-                    imgsz=VIDEO_INFERENCE_IMGSZ,
-                    batch=len(curr_batch_frames),
-                )
+        # Resolve active model's actual inference parameters (imgsz, conf, iou, max_det, classes)
+        active_profile = _detection.get_profile_for_model(
+            model_path=_detection.model_path_in_use(model),
+            model_names=getattr(model, "names", None),
+        )
+        active_params = _detection.get_inference_params(active_profile)
+        is_indian6 = active_profile.schema_name == "indian_6class"
+        use_imgsz = active_params["imgsz"] if is_indian6 else VIDEO_INFERENCE_IMGSZ
+        use_conf = active_params["conf"] if is_indian6 else infer_conf
+        predict_kw = dict(
+            verbose=False,
+            classes=class_ids_for_model(model),
+            conf=use_conf,
+            iou=active_params["iou"],
+            max_det=active_params["max_det"],
+            imgsz=use_imgsz,
+        )
+
+        # Route through CrossCameraMicroBatcher when enabled, with cancellation & serialized fallback
+        if _detection.is_micro_batching_enabled():
+            batcher = _detection.get_micro_batcher()
+            futs = batcher.submit_batch_async(
+                [(norm_dir, meta[1], fr) for fr, meta in zip(curr_batch_frames, curr_batch_meta)],
+                predict_kw,
+            )
+            res_chunk = []
+            for fut in futs:
+                if cancellation_check and cancellation_check():
+                    raise OperationCancelledError(f"Video processing cancelled during {norm_dir} analysis.")
+                res_chunk.append(fut.result(timeout=30.0))
+        else:
+            # Vectorized batch YOLO inference with PyTorch inference mode (zero autograd tracking memory)
+            inference_ctx = torch.inference_mode() if torch is not None else nullcontext()
+            with inference_ctx:
+                # Another job may have used the model for a while
+                with model_access(cancellation_check, f"Video processing cancelled during {norm_dir} analysis."):
+                    res_chunk = model.predict(
+                        curr_batch_frames,
+                        batch=len(curr_batch_frames),
+                        **predict_kw,
+                    )
 
         min_box_dim = max(_MIN_BOX_FLOOR, int(round(_MIN_BOX_BASE * (target_w / 1280.0))))
 

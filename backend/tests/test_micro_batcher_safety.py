@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -14,13 +15,14 @@ from pathlib import Path
 
 import numpy as np
 
-PROJ_BACKEND = Path(r"C:\Users\HARSH AGGARWAL\.gemini\antigravity\scratch\Urban-Flow\backend")
-sys.path.insert(0, str(PROJ_BACKEND))
+PROJ_BACKEND = Path(__file__).resolve().parents[1]
+if str(PROJ_BACKEND) not in sys.path:
+    sys.path.insert(0, str(PROJ_BACKEND))
 
 from services.micro_batcher import CrossCameraMicroBatcher
 
-OUT_DIR = Path(r"C:\Users\HARSH AGGARWAL\.gemini\antigravity\scratch\UrbanFlow_Final_v3_Results")
-OUT_DIR.mkdir(parents=True, exist_ok=True)
+_OUT_ENV = os.getenv("URBANFLOW_SAFETY_TEST_OUT", "").strip()
+OUT_DIR = Path(_OUT_ENV) if _OUT_ENV else None
 
 
 def test_model_epoch_isolation_deterministic() -> dict:
@@ -155,7 +157,9 @@ def main():
     r2 = test_shutdown_timeout_no_duplicate_worker_deterministic()
     print("2. SHUTDOWN TIMEOUT SINGLE-WORKER LIFECYCLE (DETERMINISTIC): PASS", flush=True)
     out = {"model_epoch_isolation": r1, "shutdown_timeout_single_worker": r2}
-    (OUT_DIR / "v3_deterministic_safety_tests.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    if OUT_DIR is not None:
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        (OUT_DIR / "v3_deterministic_safety_tests.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(json.dumps(out, indent=2), flush=True)
 
 

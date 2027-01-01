@@ -437,16 +437,19 @@ def reset_model_cache_for_switch() -> None:
 
 
 def _available_model_path() -> Path | None:
-    """The file that would be loaded now. A model chosen with YOLO_MODEL_PATH is never swapped for another one (CM-4)."""
+    """The file that would be loaded now.
+    An explicit YOLO_MODEL_PATH or URBANFLOW_MODEL_ID is NEVER silently swapped for an unrelated model."""
     custom_path_env = os.getenv("YOLO_MODEL_PATH", "").strip()
     if custom_path_env:
         custom_path = Path(custom_path_env).resolve()
         return custom_path if custom_path.is_file() else None
     selected_id = resolve_selected_model_id()
-    if selected_id in REGISTERED_MODELS:
-        entry = REGISTERED_MODELS[selected_id]
-        if entry.path.is_file():
-            return entry.path
+    if selected_id:
+        entry = REGISTERED_MODELS.get(selected_id)
+        if entry is None or not entry.path.is_file():
+            # Explicit selection missing or unknown -> fail clearly (never fall back to COCO!)
+            return None
+        return entry.path
     backend_dir = Path(__file__).resolve().parents[1]
     return next(
         (backend_dir / filename for filename in MODEL_FILES if (backend_dir / filename).is_file()),
@@ -830,13 +833,19 @@ def _detect_candidates(
         # 4-camera CCTV layout:
         # Full-frame inference with road ROI perspective filtering
         stage1_model = _is_stage1_6class_model(model)
+        _prof = get_profile_for_model(model_path=model_path_in_use(model), model_names=getattr(model, "names", None))
+        _iparams = get_inference_params(_prof)
+        _use_conf = VIT_CONFIDENCE if vit_model else (_iparams["conf"] if stage1_model else (INDIA_CONFIDENCE if india_model else 0.08))
+        _use_imgsz = _iparams["imgsz"] if stage1_model else imgsz
         with model_access(cancellation_check, "Detection was cancelled while acquiring inference lock."):
             full_res = model.predict(
                 frame,
                 verbose=False,
                 classes=class_ids_for_model(model),
-                conf=VIT_CONFIDENCE if vit_model else INDIA_CONFIDENCE if india_model else 0.08,
-                imgsz=imgsz,
+                conf=_use_conf,
+                iou=_iparams["iou"],
+                max_det=_iparams["max_det"],
+                imgsz=_use_imgsz,
             )[0]
 
         if cancellation_check and cancellation_check():
@@ -904,13 +913,19 @@ def _detect_candidates(
             raise OperationCancelledError("Detection was cancelled before aerial inference.")
 
         stage1_model = _is_stage1_6class_model(model)
+        _prof = get_profile_for_model(model_path=model_path_in_use(model), model_names=getattr(model, "names", None))
+        _iparams = get_inference_params(_prof)
+        _use_conf = VIT_CONFIDENCE if vit_model else (_iparams["conf"] if stage1_model else (INDIA_CONFIDENCE if india_model else 0.10))
+        _use_imgsz = _iparams["imgsz"] if stage1_model else imgsz
         with model_access(cancellation_check, "Detection was cancelled while acquiring inference lock."):
             full_res = model.predict(
                 frame,
                 verbose=False,
                 classes=class_ids_for_model(model),
-                conf=VIT_CONFIDENCE if vit_model else INDIA_CONFIDENCE if india_model else 0.10,
-                imgsz=imgsz,
+                conf=_use_conf,
+                iou=_iparams["iou"],
+                max_det=_iparams["max_det"],
+                imgsz=_use_imgsz,
             )[0]
 
         if cancellation_check and cancellation_check():
